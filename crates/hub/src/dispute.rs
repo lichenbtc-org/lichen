@@ -247,7 +247,7 @@ impl<L: HubL2> Inner<L> {
                     }
                     lichen_babe::statement::mock_prove(&journal)
                 }
-                lichen_babe::statement::Kind::Risc0(_) | lichen_babe::statement::Kind::Sp1(_) => match self.hp_proof(cid, &input, &journal)? {
+                lichen_babe::statement::Kind::Risc0(_) | lichen_babe::statement::Kind::Sp1(_) | lichen_babe::statement::Kind::Sp1Own(..) => match self.hp_proof(cid, &input, &journal)? {
                     Some(p) => p,
                     None => return Ok(false),
                 },
@@ -315,7 +315,7 @@ impl<L: HubL2> Inner<L> {
         }
         match self.cfg.statement.hp_kind()? {
             lichen_babe::statement::Kind::Mock => Ok(Some(lichen_babe::statement::mock_prove(&journal))),
-            lichen_babe::statement::Kind::Risc0(_) | lichen_babe::statement::Kind::Sp1(_) => {
+            lichen_babe::statement::Kind::Risc0(_) | lichen_babe::statement::Kind::Sp1(_) | lichen_babe::statement::Kind::Sp1Own(..) => {
                 let seal = self.hp_dir(cid).join("proof.seal");
                 if !seal.exists() {
                     return Ok(None);
