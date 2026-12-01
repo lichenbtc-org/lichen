@@ -10,11 +10,16 @@
 //! The proof's points travel as RISC Zero's do: a 256-byte seal
 //! ([`crate::statement::proof_from_seal`]); [`seal`] takes it out of
 //! SP1's encoding, checking the rest is what the inputs assume.
+//!
+//! A contract may instead verify under a [`Key`] of its own: the same
+//! circuit's key from a setup its parties made (a holder who trusts no
+//! public ceremony), with the same public inputs.
 
 use std::sync::OnceLock;
 
-use anyhow::{ensure, Result};
-use ark_bn254::{Bn254, Fr};
+use anyhow::{ensure, Context, Result};
+use ark_bn254::{Bn254, Fr, G1Affine, G2Affine};
+use ark_ec::AffineRepr;
 use ark_groth16::VerifyingKey;
 use sha2::{Digest, Sha256};
 use sp1_verifier::{hash_public_inputs, load_ark_groth16_verifying_key_from_bytes, load_ark_public_inputs_from_bytes};
@@ -31,7 +36,62 @@ pub fn verifying_key() -> VerifyingKey<Bn254> {
 /// VK_ROOT_BYTES`), so that a build linking another SP1 release, whose
 /// proofs these would not verify, refuses its contracts instead.
 pub fn setup_digest() -> [u8; 32] {
-    Sha256::new().chain_update(*GROTH16_VK_BYTES).chain_update(*VK_ROOT_BYTES).finalize().into()
+    digest_of(&GROTH16_VK_BYTES)
+}
+
+fn digest_of(key: &[u8]) -> [u8; 32] {
+    Sha256::new().chain_update(key).chain_update(*VK_ROOT_BYTES).finalize().into()
+}
+
+/// The length of a key of SP1's Groth16 circuit as gnark writes it: α, β
+/// (G1 and G2), γ, δ (G1 and G2), the six points of the public inputs and
+/// two counts of commitments, none.
+const KEY_LEN: usize = 32 + 32 + 64 + 64 + 32 + 64 + 4 + 6 * 32 + 4 + 4;
+
+/// A Groth16 key of SP1's circuit (v6.1.0) from a setup other than SP1's
+/// public ceremony: a contract's own. Made only from bytes in gnark's
+/// encoding (`groth16_vk.bin`) whose every point is in its group, so that
+/// a key from the other party can't make a proof verify that shouldn't.
+#[derive(Clone, Debug)]
+pub struct Key {
+    bytes: Vec<u8>,
+    vk: VerifyingKey<Bn254>,
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Key) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for Key {}
+
+impl Key {
+    pub fn from_gnark(bytes: &[u8]) -> Result<Key> {
+        ensure!(bytes.len() == KEY_LEN, "an SP1 Groth16 key is {KEY_LEN} bytes, not {}", bytes.len());
+        ensure!(bytes[KEY_LEN - 8..] == [0; 8], "a key with commitments, of another circuit");
+        let vk = load_ark_groth16_verifying_key_from_bytes(bytes).ok().context("not a gnark Groth16 key")?;
+        ensure!(vk.gamma_abc_g1.len() == 6, "a key for {} public inputs, not SP1's 5", vk.gamma_abc_g1.len().saturating_sub(1));
+        let g1 = |p: &G1Affine| p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve() && !p.is_zero();
+        let g2 = |p: &G2Affine| p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve() && !p.is_zero();
+        ensure!(g1(&vk.alpha_g1) && vk.gamma_abc_g1.iter().all(g1), "a G1 point of the key not in its group");
+        ensure!([vk.beta_g2, vk.gamma_g2, vk.delta_g2].iter().all(g2), "a G2 point of the key not in its group");
+        Ok(Key { bytes: bytes.to_vec(), vk })
+    }
+
+    /// Its bytes, as gnark writes it.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn verifying_key(&self) -> &VerifyingKey<Bn254> {
+        &self.vk
+    }
+
+    /// What a contract under it binds, as [`setup_digest`] for SP1's.
+    pub fn digest(&self) -> [u8; 32] {
+        digest_of(&self.bytes)
+    }
 }
 
 /// The public inputs of the claim that the program `vkey` (its verifying
@@ -46,8 +106,17 @@ pub fn public_inputs(vkey: &[u8; 32], journal: &[u8]) -> [Fr; 5] {
 /// code, the recursion root and the nonce, 32 bytes each, then the seal),
 /// if those are SP1's key, 0, this release's root and 0.
 pub fn seal(bytes: &[u8]) -> Result<&[u8]> {
+    seal_of(bytes, &GROTH16_VK_BYTES)
+}
+
+/// [`seal`] of a proof under a contract's own key.
+pub fn seal_under<'a>(bytes: &'a [u8], key: &Key) -> Result<&'a [u8]> {
+    seal_of(bytes, &key.bytes)
+}
+
+fn seal_of<'a>(bytes: &'a [u8], key: &[u8]) -> Result<&'a [u8]> {
     ensure!(bytes.len() == 4 + 3 * 32 + 256, "an SP1 Groth16 proof is 356 bytes, not {}", bytes.len());
-    ensure!(bytes[..4] == Sha256::digest(*GROTH16_VK_BYTES)[..4], "a proof for another Groth16 key");
+    ensure!(bytes[..4] == Sha256::digest(key)[..4], "a proof for another Groth16 key");
     ensure!(bytes[4..36] == [0; 32], "a proof of a nonzero exit code");
     ensure!(bytes[36..68] == *VK_ROOT_BYTES, "a proof of another SP1 release's recursion");
     ensure!(bytes[68..100] == [0; 32], "a proof with a nonzero nonce");
@@ -89,6 +158,54 @@ mod tests {
     #[test]
     fn the_setup_is_sp1_6_s_public_one() {
         assert_eq!(hex::encode(setup_digest()), "b577d1e1ba2b52d635d27e2887916d1b1bbe6cde172b7d7bca51551cd031846b");
+    }
+
+    /// SP1's key is one of its circuit's keys as a contract's own would
+    /// be: the same digest, the same proofs.
+    #[test]
+    fn a_key_of_its_own_verifies_as_sp1_s_does() {
+        let key = Key::from_gnark(&GROTH16_VK_BYTES).unwrap();
+        assert_eq!(key.digest(), setup_digest());
+        assert_eq!(key.bytes(), *GROTH16_VK_BYTES);
+        let bytes = hex::decode(BYTES).unwrap();
+        let proof = proof_from_seal(seal_under(&bytes, &key).unwrap()).unwrap();
+        let vkey: [u8; 32] = hex::decode(VKEY).unwrap().try_into().unwrap();
+        let journal = hex::decode(JOURNAL).unwrap();
+        let own = Kind::Sp1Own(vkey, std::sync::Arc::new(key));
+        assert!(own.verify(&journal, &proof));
+        let mut other = journal.clone();
+        other[67] ^= 1;
+        assert!(!own.verify(&other, &proof));
+        assert_ne!(own, Kind::Sp1(vkey));
+    }
+
+    #[test]
+    fn a_key_is_refused_unless_it_is_of_sp1_s_circuit_and_in_its_groups() {
+        let good = GROTH16_VK_BYTES.to_vec();
+        assert!(Key::from_gnark(&good[1..]).is_err());
+        assert!(Key::from_gnark(&[good.as_slice(), &[0]].concat()).is_err());
+        let mut commitments = good.clone();
+        commitments[KEY_LEN - 1] = 1;
+        assert!(Key::from_gnark(&commitments).is_err());
+        // Any other x of β, γ or δ in G2 (compressed, 64 bytes each at 64,
+        // 128 and 224): on no curve point, or on one outside the group.
+        let mut loaded = 0;
+        for at in [127, 191, 287] {
+            for flip in 1..=16u8 {
+                let mut bad = good.clone();
+                bad[at] ^= flip;
+                assert!(Key::from_gnark(&bad).is_err(), "byte {at} ^ {flip}");
+                loaded += load_ark_groth16_verifying_key_from_bytes(&bad).is_ok() as u32;
+            }
+        }
+        assert!(loaded > 0, "SP1's loader takes points outside the group, which the key refuses");
+        // A proof under one key is no proof under another.
+        let bytes = hex::decode(BYTES).unwrap();
+        let mut other = good.clone();
+        other[KEY_LEN - 9] ^= 1; // the last input point's x
+        if let Ok(other) = Key::from_gnark(&other) {
+            assert!(seal_under(&bytes, &other).unwrap_err().to_string().contains("another Groth16 key"));
+        }
     }
 
     #[test]

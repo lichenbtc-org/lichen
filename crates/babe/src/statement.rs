@@ -1,12 +1,13 @@
 //! The statement BABE verifies, as both parties build it. With the hub
 //! proving ([`crate::graph`]), the hub's statement (an L2's guest):
 //! RISC Zero's (its guest's receipt wrapped in Groth16, [`crate::risc0`]),
-//! SP1's (its program's proof in Groth16, [`crate::sp1`]) or the mock (a Groth16 proof of a toy circuit, for tests of the
+//! SP1's (its program's proof in Groth16, [`crate::sp1`], under SP1's
+//! public key or the contract's own) or the mock (a Groth16 proof of a toy circuit, for tests of the
 //! protocol). Either way its public input is the contract's journal,
 //! fixed at opening. And a proof's encoding, and π1 read back from the
 //! bits `assert` signs.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{ensure, Context, Result};
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
@@ -27,7 +28,7 @@ pub fn image_id(hex: &str) -> [u8; 32] {
 }
 
 /// Which statement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// RISC Zero's receipt of the hub's statement guest (its image id),
     /// in Groth16.
@@ -35,6 +36,8 @@ pub enum Kind {
     /// SP1's proof of the hub's statement program (its verifying key's
     /// hash, big-endian), in Groth16 under SP1's public key.
     Sp1([u8; 32]),
+    /// The same, under a key of the contract's own setup.
+    Sp1Own([u8; 32], Arc<crate::sp1::Key>),
     /// A proof anyone can make: for tests of the protocol, not of the
     /// claim.
     Mock,
@@ -69,13 +72,14 @@ impl Kind {
         match self {
             Kind::Risc0(_) => crate::risc0::verifying_key(),
             Kind::Sp1(_) => crate::sp1::verifying_key(),
+            Kind::Sp1Own(_, key) => key.verifying_key().clone(),
             Kind::Mock => mock_keys().1.clone(),
         }
     }
     pub fn public_inputs(&self, journal: &[u8]) -> Vec<Fr> {
         match self {
             Kind::Risc0(id) => crate::risc0::public_inputs(id, journal).to_vec(),
-            Kind::Sp1(vkey) => crate::sp1::public_inputs(vkey, journal).to_vec(),
+            Kind::Sp1(vkey) | Kind::Sp1Own(vkey, _) => crate::sp1::public_inputs(vkey, journal).to_vec(),
             Kind::Mock => vec![mock_input(journal)],
         }
     }
