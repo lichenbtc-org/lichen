@@ -155,30 +155,42 @@ pub fn default_duration(net: Net) -> u32 {
 
 /// The statement the disputes run: the hub's (an L2's guest), that a
 /// claim posted is owed at most what the hub says. `hub-proves` a RISC
-/// Zero proof of the guest `image`, `hub-proves-mock` a proof of a toy
-/// circuit anyone can make, for tests of the protocol
+/// Zero proof of the guest `image`, `hub-proves-sp1` an SP1 proof of the
+/// program `image` (its verifying key's hash), `hub-proves-mock` a proof
+/// of a toy circuit anyone can make, for tests of the protocol
 /// (`lichen_babe::statement`). Both sides must run the same one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
-    pub mock: bool,
-    /// The L2's guest's image id.
+    pub prover: Prover,
+    /// The L2's guest's image id (RISC Zero) or verifying key hash (SP1).
     pub image: [u8; 32],
 }
 
+/// Who proves the hub's statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prover {
+    Risc0,
+    Sp1,
+    Mock,
+}
+
 impl Statement {
-    /// `hub-proves` or `hub-proves-mock`, for the guest `image`.
+    /// `hub-proves`, `hub-proves-sp1` or `hub-proves-mock`, for the guest
+    /// `image`.
     pub fn parse(s: &str, image: [u8; 32]) -> Result<Statement> {
-        match s {
-            "hub-proves" => Ok(Statement { mock: false, image }),
-            "hub-proves-mock" => Ok(Statement { mock: true, image }),
-            _ => bail!("a statement is `hub-proves` or `hub-proves-mock`"),
-        }
+        let prover = match s {
+            "hub-proves" => Prover::Risc0,
+            "hub-proves-sp1" => Prover::Sp1,
+            "hub-proves-mock" => Prover::Mock,
+            _ => bail!("a statement is `hub-proves`, `hub-proves-sp1` or `hub-proves-mock`"),
+        };
+        Ok(Statement { prover, image })
     }
     pub fn id(&self) -> &'static str {
-        if self.mock {
-            "hub-proves-mock"
-        } else {
-            "hub-proves"
+        match self.prover {
+            Prover::Risc0 => "hub-proves",
+            Prover::Sp1 => "hub-proves-sp1",
+            Prover::Mock => "hub-proves-mock",
         }
     }
 }
@@ -749,7 +761,7 @@ mod tests {
         for n in ["regtest", "mutinynet", "signet", "testnet4"] {
             assert_eq!(n.parse::<Net>().unwrap().to_string(), n);
         }
-        for s in ["hub-proves", "hub-proves-mock"] {
+        for s in ["hub-proves", "hub-proves-sp1", "hub-proves-mock"] {
             assert_eq!(Statement::parse(s, [0; 32]).unwrap().id(), s);
         }
         assert!(Statement::parse("babe", [0; 32]).is_err());
