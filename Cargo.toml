@@ -34,6 +34,8 @@ lichen-payout = { path = "crates/payout" }
 # the Bitcoin layer (lichenbtc-org/lichen-btc)
 lichen-btc = { git = "https://github.com/lichenbtc-org/lichen-btc", rev = "d7d2de04f7f8d51b44f61a68c7e1789f36502071" }
 lichen-wots = { git = "https://github.com/lichenbtc-org/lichen-btc", rev = "d7d2de04f7f8d51b44f61a68c7e1789f36502071" }
+# SP1's Groth16 key and public inputs (sp1-verifier, arkworks types only)
+sp1-verifier = { version = "=6.10.0", default-features = false, features = ["ark"] }
 lichen-risc0 = { git = "https://github.com/lichenbtc-org/lichen-btc", rev = "d7d2de04f7f8d51b44f61a68c7e1789f36502071" }
 
 # Dependencies (lichen-btc's crates among them) optimised even in debug
