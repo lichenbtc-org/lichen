@@ -1,14 +1,15 @@
 //! The statement BABE verifies, as both parties build it. With the hub
 //! proving ([`crate::graph`]), the hub's statement (an L2's guest):
-//! RISC Zero's (its guest's receipt wrapped in Groth16, [`crate::risc0`])
-//! or the mock (a Groth16 proof of a toy circuit, for tests of the
+//! RISC Zero's (its guest's receipt wrapped in Groth16, [`crate::risc0`]),
+//! SP1's (its program's proof in Groth16, [`crate::sp1`]) or the mock (a Groth16 proof of a toy circuit, for tests of the
 //! protocol). Either way its public input is the contract's journal,
 //! fixed at opening. And a proof's encoding, and π1 read back from the
 //! bits `assert` signs.
 
 use std::sync::OnceLock;
 
-use ark_bn254::{Bn254, Fq, Fr, G1Affine};
+use anyhow::{ensure, Context, Result};
+use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_ec::AffineRepr;
 use ark_ff::{BigInteger, PrimeField};
 use ark_groth16::{Groth16, Proof, ProvingKey, VerifyingKey};
@@ -31,6 +32,9 @@ pub enum Kind {
     /// RISC Zero's receipt of the hub's statement guest (its image id),
     /// in Groth16.
     Risc0([u8; 32]),
+    /// SP1's proof of the hub's statement program (its verifying key's
+    /// hash, big-endian), in Groth16 under SP1's public key.
+    Sp1([u8; 32]),
     /// A proof anyone can make: for tests of the protocol, not of the
     /// claim.
     Mock,
@@ -64,12 +68,14 @@ impl Kind {
     pub fn verifying_key(&self) -> VerifyingKey<Bn254> {
         match self {
             Kind::Risc0(_) => crate::risc0::verifying_key(),
+            Kind::Sp1(_) => crate::sp1::verifying_key(),
             Kind::Mock => mock_keys().1.clone(),
         }
     }
     pub fn public_inputs(&self, journal: &[u8]) -> Vec<Fr> {
         match self {
             Kind::Risc0(id) => crate::risc0::public_inputs(id, journal).to_vec(),
+            Kind::Sp1(vkey) => crate::sp1::public_inputs(vkey, journal).to_vec(),
             Kind::Mock => vec![mock_input(journal)],
         }
     }
@@ -94,6 +100,27 @@ pub fn proof_to_bytes(p: &Proof<Bn254>) -> Vec<u8> {
 
 pub fn proof_from_bytes(b: &[u8]) -> Option<Proof<Bn254>> {
     Proof::deserialize_compressed(b).ok()
+}
+
+/// A proof from a Groth16 seal (256 bytes: A, B, C, each coordinate
+/// big-endian, B's as `x.c1, x.c0, y.c1, y.c0`; RISC Zero's and SP1's, as
+/// gnark and Solidity write it): its points on the curve, in the group.
+pub fn proof_from_seal(seal: &[u8]) -> Result<Proof<Bn254>> {
+    ensure!(seal.len() == 256, "a Groth16 seal is 256 bytes, not {}", seal.len());
+    let fq = |i: usize| -> Result<Fq> {
+        let be = &seal[32 * i..32 * (i + 1)];
+        let x = Fq::from_be_bytes_mod_order(be);
+        ensure!(x.into_bigint().to_bytes_be() == be, "a coordinate beyond the field");
+        Ok(x)
+    };
+    let g1 = |i: usize| -> Result<G1Affine> {
+        let p = G1Affine::new_unchecked(fq(i)?, fq(i + 1)?);
+        ensure!(p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve(), "not a G1 point");
+        Ok(p)
+    };
+    let b = G2Affine::new_unchecked(Fq2::new(fq(3)?, fq(2)?), Fq2::new(fq(5)?, fq(4)?));
+    ensure!(b.is_on_curve() && b.is_in_correct_subgroup_assuming_on_curve(), "not a G2 point");
+    Ok(Proof { a: g1(0).context("A")?, b, c: g1(6).context("C")? })
 }
 
 /// π2 and π3 as the hub hands them over, off chain (compressed).
