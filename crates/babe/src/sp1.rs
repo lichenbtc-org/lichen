@@ -26,6 +26,14 @@ pub fn verifying_key() -> VerifyingKey<Bn254> {
     KEY.get_or_init(|| load_ark_groth16_verifying_key_from_bytes(&GROTH16_VK_BYTES).expect("SP1's Groth16 key")).clone()
 }
 
+/// What a contract binds of the setup it verifies under: the SHA-256 of
+/// SP1's Groth16 key and the recursion root (`GROTH16_VK_BYTES ‖
+/// VK_ROOT_BYTES`), so that a build linking another SP1 release, whose
+/// proofs these would not verify, refuses its contracts instead.
+pub fn setup_digest() -> [u8; 32] {
+    Sha256::new().chain_update(*GROTH16_VK_BYTES).chain_update(*VK_ROOT_BYTES).finalize().into()
+}
+
 /// The public inputs of the claim that the program `vkey` (its verifying
 /// key's hash, big-endian: SP1's `vk.bytes32()`) exited with code 0
 /// having committed `journal`, with nonce 0.
@@ -74,6 +82,13 @@ mod tests {
         program[31] ^= 1;
         assert!(!Kind::Sp1(program).verify(&journal, &proof));
         assert!(!Kind::Risc0(vkey).verify(&journal, &proof));
+    }
+
+    /// The setup this build verifies under; a new `sp1-verifier` that
+    /// changes it changes every contract's, and must be a decision.
+    #[test]
+    fn the_setup_is_sp1_6_s_public_one() {
+        assert_eq!(hex::encode(setup_digest()), "b577d1e1ba2b52d635d27e2887916d1b1bbe6cde172b7d7bca51551cd031846b");
     }
 
     #[test]
