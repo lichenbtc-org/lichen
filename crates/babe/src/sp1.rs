@@ -162,7 +162,8 @@ fn g1_of(bytes: &[u8]) -> Result<G1Affine> {
 
 /// The public inputs of the claim that the program `vkey` (its verifying
 /// key's hash, big-endian: SP1's `vk.bytes32()`) exited with code 0
-/// having committed `journal`, with nonce 0.
+/// having committed `journal`, with nonce 0. Changing what they are makes
+/// another statement, which needs an id of its own in `lichen_proto`.
 pub fn public_inputs(vkey: &[u8; 32], journal: &[u8]) -> [Fr; 5] {
     load_ark_public_inputs_from_bytes(vkey, &hash_public_inputs(journal), &[0; 32], &VK_ROOT_BYTES, &[0; 32])
 }

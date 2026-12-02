@@ -84,8 +84,13 @@ statement's terms (`HpSetup::l2`), her keys for the front
 part (`OpenOffer::l2_offer`), the hub's info (`Info::l2`), and the
 wallet's record of an offer (`Locked::l2`). The statement is a RISC Zero
 guest of the L2's, whose image id is in the contract, or an SP1 program,
-whose verifying key hash is (`hub-proves-sp1`); lichen checks its
-Groth16 wrap (`lichen_babe::statement::Kind::Risc0`, `Kind::Sp1`).
+whose verifying key hash is (`hub-proves-sp1/` and the digest of the
+SP1 setup it verifies under, `lichen_babe::sp1::setup_digest`); lichen
+checks its Groth16 wrap (`lichen_babe::statement::Kind::Risc0`,
+`Kind::Sp1`). A build of another SP1 setup (another release's key or
+recursion root) refuses the contracts of the earlier one, the hub's
+dispute and the wallet's exit alike: a hub upgrading SP1 keeps a build
+of the earlier setup running until its contracts close.
 
 The two L2s are the worked examples:
 
