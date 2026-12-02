@@ -155,10 +155,15 @@ pub fn default_duration(net: Net) -> u32 {
 
 /// The statement the disputes run: the hub's (an L2's guest), that a
 /// claim posted is owed at most what the hub says. `hub-proves` a RISC
-/// Zero proof of the guest `image`, `hub-proves-sp1` an SP1 proof of the
-/// program `image` (its verifying key's hash), `hub-proves-mock` a proof
-/// of a toy circuit anyone can make, for tests of the protocol
-/// (`lichen_babe::statement`). Both sides must run the same one.
+/// Zero proof of the guest `image`, `hub-proves-sp1/SETUP` an SP1 proof of
+/// the program `image` (its verifying key's hash) under the setup of
+/// digest `SETUP` (`lichen_babe::sp1::setup_digest`, in hex),
+/// `hub-proves-mock` a proof of a toy circuit anyone can make, for tests
+/// of the protocol (`lichen_babe::statement`). Both sides must run the
+/// same one: the hub's info and a contract's record name it
+/// ([`Statement::id`]), and a contract of another is refused
+/// ([`Record::build`]), so one opened under an SP1 setup this build no
+/// longer verifies under is never judged under another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     pub prover: Prover,
@@ -175,24 +180,33 @@ pub enum Prover {
 }
 
 impl Statement {
-    /// `hub-proves`, `hub-proves-sp1` or `hub-proves-mock`, for the guest
-    /// `image`.
+    /// One of this build's statements by its id ([`Statement::id`]), for
+    /// the guest `image`: `hub-proves`, `hub-proves-sp1/SETUP` of this
+    /// build's SP1 setup, or `hub-proves-mock`.
     pub fn parse(s: &str, image: [u8; 32]) -> Result<Statement> {
         let prover = match s {
             "hub-proves" => Prover::Risc0,
-            "hub-proves-sp1" => Prover::Sp1,
             "hub-proves-mock" => Prover::Mock,
-            _ => bail!("a statement is `hub-proves`, `hub-proves-sp1` or `hub-proves-mock`"),
+            s if s == sp1_id() => Prover::Sp1,
+            s if s.starts_with("hub-proves-sp1") => bail!("{s}: an SP1 statement of another setup than this build's, {}", sp1_id()),
+            _ => bail!("a statement is `hub-proves`, `{}` or `hub-proves-mock`", sp1_id()),
         };
         Ok(Statement { prover, image })
     }
-    pub fn id(&self) -> &'static str {
+    /// What the hub's info and a contract's record name the statement by:
+    /// for SP1's, its setup too, so that a build verifying under another
+    /// refuses the contract rather than judging it under that one.
+    pub fn id(&self) -> String {
         match self.prover {
-            Prover::Risc0 => "hub-proves",
-            Prover::Sp1 => "hub-proves-sp1",
-            Prover::Mock => "hub-proves-mock",
+            Prover::Risc0 => "hub-proves".into(),
+            Prover::Sp1 => sp1_id(),
+            Prover::Mock => "hub-proves-mock".into(),
         }
     }
+}
+
+fn sp1_id() -> String {
+    format!("hub-proves-sp1/{}", hex::encode(lichen_babe::sp1::setup_digest()))
 }
 
 /// What the hub offers (`GET /info`).
@@ -520,6 +534,7 @@ pub fn sign_anchor(kp: &bitcoin::key::Keypair, child: &Transaction, prevouts: &[
 /// and both parties' signatures on the pre-signed set.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
+    /// The statement's id ([`Statement::id`]): SP1's names its setup.
     pub statement: String,
     /// The Bitcoin network, which fixes the contract's timing.
     #[serde(default)]
@@ -818,10 +833,16 @@ mod tests {
         for n in ["regtest", "mutinynet", "signet", "testnet4"] {
             assert_eq!(n.parse::<Net>().unwrap().to_string(), n);
         }
-        for s in ["hub-proves", "hub-proves-sp1", "hub-proves-mock"] {
+        let sp1 = "hub-proves-sp1/b577d1e1ba2b52d635d27e2887916d1b1bbe6cde172b7d7bca51551cd031846b";
+        for s in ["hub-proves", sp1, "hub-proves-mock"] {
             assert_eq!(Statement::parse(s, [0; 32]).unwrap().id(), s);
         }
         assert!(Statement::parse("babe", [0; 32]).is_err());
+        // SP1's of another setup, or of none named
+        let other = format!("{}0", &sp1[..sp1.len() - 1]);
+        for s in [other.as_str(), "hub-proves-sp1", "hub-proves-sp1/"] {
+            assert!(format!("{:#}", Statement::parse(s, [0; 32]).unwrap_err()).contains("another setup"), "{s}");
+        }
         // the windows are in blocks: wider where blocks come faster or in bursts
         assert!(params(Net::Mutinynet).delta > params(Net::Signet).delta);
         assert!(params(Net::Testnet4).delta > params(Net::Signet).delta);
