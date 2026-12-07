@@ -7,10 +7,8 @@
 //! `c ‖ D ‖ H(O_D ‖ margin)`, known at opening: so are the public inputs,
 //! and Alice garbles before anyone proves.
 
-use anyhow::{ensure, Context, Result};
-use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
-use ark_ff::{BigInteger, PrimeField};
-use ark_groth16::{Proof, VerifyingKey};
+use ark_bn254::{Bn254, Fr};
+use ark_groth16::VerifyingKey;
 use lichen_risc0::groth16;
 
 pub fn verifying_key() -> VerifyingKey<Bn254> {
@@ -23,26 +21,9 @@ pub fn public_inputs(image_id: &[u8; 32], journal: &[u8]) -> [Fr; 5] {
     groth16::public_inputs(&groth16::claim_digest(image_id, journal))
 }
 
-/// A proof from RISC Zero's Groth16 seal (256 bytes: A, B, C, each
-/// coordinate big-endian, B's as `x.c1, x.c0, y.c1, y.c0`), as
-/// `lichen-r0 hp-proof` writes it: its points on the curve, in the group.
-pub fn proof_from_seal(seal: &[u8]) -> Result<Proof<Bn254>> {
-    ensure!(seal.len() == 256, "a Groth16 seal is 256 bytes, not {}", seal.len());
-    let fq = |i: usize| -> Result<Fq> {
-        let be = &seal[32 * i..32 * (i + 1)];
-        let x = Fq::from_be_bytes_mod_order(be);
-        ensure!(x.into_bigint().to_bytes_be() == be, "a coordinate beyond the field");
-        Ok(x)
-    };
-    let g1 = |i: usize| -> Result<G1Affine> {
-        let p = G1Affine::new_unchecked(fq(i)?, fq(i + 1)?);
-        ensure!(p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve(), "not a G1 point");
-        Ok(p)
-    };
-    let b = G2Affine::new_unchecked(Fq2::new(fq(3)?, fq(2)?), Fq2::new(fq(5)?, fq(4)?));
-    ensure!(b.is_on_curve() && b.is_in_correct_subgroup_assuming_on_curve(), "not a G2 point");
-    Ok(Proof { a: g1(0).context("A")?, b, c: g1(6).context("C")? })
-}
+/// A proof from RISC Zero's Groth16 seal, as `lichen-r0 hp-proof` writes
+/// it (the encoding SP1's shares).
+pub use crate::statement::proof_from_seal;
 
 #[cfg(test)]
 mod tests {

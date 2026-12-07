@@ -247,7 +247,7 @@ impl<L: HubL2> Inner<L> {
                     }
                     lichen_babe::statement::mock_prove(&journal)
                 }
-                lichen_babe::statement::Kind::Risc0(_) => match self.hp_proof(cid, &input, &journal)? {
+                lichen_babe::statement::Kind::Risc0(_) | lichen_babe::statement::Kind::Sp1(_) | lichen_babe::statement::Kind::Sp1Own(..) => match self.hp_proof(cid, &input, &journal)? {
                     Some(p) => p,
                     None => return Ok(false),
                 },
@@ -261,8 +261,9 @@ impl<L: HubL2> Inner<L> {
         Ok(true)
     }
 
-    /// The proof of the hub's statement for contract `cid` (RISC Zero's,
-    /// wrapped in Groth16), once proved, from `input`: the prover
+    /// The proof of the hub's statement for contract `cid` (RISC Zero's or
+    /// SP1's, wrapped in Groth16: the prover writes its 256-byte seal), once
+    /// proved, from `input`: the prover
     /// ([`Config::prover`]; LICHEN_HP_PROVER names another) runs in the
     /// background, one a contract, its files in `hp/<cid>/`. None while it
     /// proves; a failed prover is run again.
@@ -270,7 +271,7 @@ impl<L: HubL2> Inner<L> {
         let dir = self.hp_dir(cid);
         let seal = dir.join("proof.seal");
         if seal.exists() {
-            let p = lichen_babe::risc0::proof_from_seal(&std::fs::read(&seal)?).context("the prover's seal")?;
+            let p = lichen_babe::statement::proof_from_seal(&std::fs::read(&seal)?).context("the prover's seal")?;
             ensure!(self.cfg.statement.hp_kind()?.verify(journal, &p), "the prover's proof doesn't verify for this contract");
             self.note_once(format!("contract {cid}: the statement proved; asserting"));
             return Ok(Some(p));
@@ -314,12 +315,12 @@ impl<L: HubL2> Inner<L> {
         }
         match self.cfg.statement.hp_kind()? {
             lichen_babe::statement::Kind::Mock => Ok(Some(lichen_babe::statement::mock_prove(&journal))),
-            lichen_babe::statement::Kind::Risc0(_) => {
+            lichen_babe::statement::Kind::Risc0(_) | lichen_babe::statement::Kind::Sp1(_) | lichen_babe::statement::Kind::Sp1Own(..) => {
                 let seal = self.hp_dir(cid).join("proof.seal");
                 if !seal.exists() {
                     return Ok(None);
                 }
-                Ok(Some(lichen_babe::risc0::proof_from_seal(&std::fs::read(&seal)?).context("the prover's seal")?))
+                Ok(Some(lichen_babe::statement::proof_from_seal(&std::fs::read(&seal)?).context("the prover's seal")?))
             }
         }
     }

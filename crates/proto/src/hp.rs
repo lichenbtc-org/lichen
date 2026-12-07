@@ -150,10 +150,14 @@ pub fn windows(net: Net) -> Windows {
 }
 
 impl Statement {
-    /// The hub's statement's kind: RISC Zero's (the L2's guest), or the
-    /// mock.
+    /// The hub's statement's kind: RISC Zero's or SP1's (the L2's guest),
+    /// or the mock.
     pub fn hp_kind(&self) -> Result<Kind> {
-        Ok(if self.mock { Kind::Mock } else { Kind::Risc0(self.image) })
+        Ok(match self.prover {
+            crate::Prover::Risc0 => Kind::Risc0(self.image),
+            crate::Prover::Sp1 => Kind::Sp1(self.image),
+            crate::Prover::Mock => Kind::Mock,
+        })
     }
 }
 

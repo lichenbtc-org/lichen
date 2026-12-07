@@ -9,6 +9,8 @@ license.workspace = true
 anyhow.workspace = true
 # RISC Zero's verifying key and claim, checked natively
 lichen-risc0.workspace = true
+# SP1's Groth16 key and public inputs
+sp1-verifier.workspace = true
 # the reveal on chain: adaptor signatures, scripts, keys
 lichen-btc.workspace = true
 # the graph, on lichen's contract
