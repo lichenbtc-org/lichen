@@ -28,7 +28,7 @@ struct OneLink {
 
 impl Front for OneLink {
     fn core(&self) -> Core<'_> {
-        Core { terms: &self.terms, params: &self.params, pubs: &self.pubs }
+        Core { terms: &self.terms, params: &self.params, pubs: &self.pubs, close_spk: &self.pubs[0].payout_spk }
     }
     fn links(&self) -> anyhow::Result<Vec<FrontLink>> {
         let ctx = self.core().ctx();
@@ -89,7 +89,7 @@ fn dispute(wots: bool) -> (u64, u64) {
     let alice = PartyKeys::from_seed(Role::User, Seed::from_label("alice"));
     let hub = PartyKeys::from_seed(Role::Hub, Seed::from_label("hub"));
     let terms =
-        Terms { id: 1, unit: Amount::from_sat(1_000), bits: 10, low_bits: 0, deposit: 400, t_close: 100_000, reserve_alice: Amount::from_sat(20_000), reserve_hub: Amount::from_sat(100_000), rest: 0 };
+        Terms { id: 1, unit: Amount::from_sat(1_000), bits: 10, low_bits: 0, deposit: 400, t_close: 100_000, reserve_alice: Amount::from_sat(20_000), reserve_hub: Amount::from_sat(100_000), rest: 0, no_equiv: false };
     let front = OneLink { terms, params: ContractParams::regtest(Amount::ZERO), pubs: [alice.public(), hub.public()] };
     let keys = keys(setup(seed, wots));
     assert_eq!(matches!(keys.pi1(), Pi1::Wots(_)), wots);
