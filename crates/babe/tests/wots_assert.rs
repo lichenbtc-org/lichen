@@ -30,7 +30,7 @@ struct OneLink {
 
 impl Front for OneLink {
     fn core(&self) -> Core<'_> {
-        Core { terms: &self.terms, params: &self.params, pubs: &self.pubs }
+        Core { terms: &self.terms, params: &self.params, pubs: &self.pubs, close_spk: &self.pubs[0].payout_spk }
     }
     fn links(&self) -> anyhow::Result<Vec<FrontLink>> {
         let ctx = self.core().ctx();
@@ -89,6 +89,7 @@ impl Dispute {
             reserve_alice: Amount::from_sat(20_000),
             reserve_hub: Amount::from_sat(100_000),
             rest: 0,
+            no_equiv: false,
         };
         let front = OneLink { terms, params: ContractParams::regtest(Amount::ZERO), pubs: [alice.public(), hub.public()] };
         let akeys = AdaptorKeys::new(&hub_seed(), DIGITS);

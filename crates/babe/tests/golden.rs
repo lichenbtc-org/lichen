@@ -102,7 +102,12 @@ fn graph(terms: Terms) -> Graph {
 /// size.
 fn terms(rest: u32) -> Terms {
     let low_bits = if rest == 0 { 0 } else { 2 };
-    Terms { id: 1, unit: Amount::from_sat(1_000), bits: 10, low_bits, deposit: 400, t_close: 100_000, reserve_alice: Amount::from_sat(20_000), reserve_hub: Amount::from_sat(100_000), rest }
+    Terms { id: 1, unit: Amount::from_sat(1_000), bits: 10, low_bits, deposit: 400, t_close: 100_000, reserve_alice: Amount::from_sat(20_000), reserve_hub: Amount::from_sat(100_000), rest, no_equiv: false }
+}
+
+/// [`terms`] with payouts that carry no `equiv_b`.
+fn terms_no_equiv(rest: u32) -> Terms {
+    Terms { no_equiv: true, ..terms(rest) }
 }
 
 /// Each pinned name and its value (a txid, or the contract's script).
@@ -243,4 +248,64 @@ fn the_graph_with_a_winternitz_pi1_is_pinned() {
             ("fold_3", "a4746459538ab0ac7cf83d025303a95384d3e9d65666249072872f4c510de601"),
         ],
     );
+}
+
+#[test]
+fn the_graph_of_a_contract_without_a_rest_and_no_equiv_is_pinned() {
+    check(
+        &graph(terms_no_equiv(0)),
+        &[
+            ("contract", "5120317dc1f0df8b878245a1eccd0ec68d61d9d3d5b2862c94c1807b659f027696c2"),
+            ("default", "31d31d7e09fa7b4f1d54c26fcb1232445c99e67fb0ce9bbf0e6b75a74a45e91e"),
+            ("request", "402a77a0a23e9a20aa6bfa3519dd8624c4567049f63fcf45f71b5b2696241c85"),
+            ("request_timeout", "fa4121cf23f4f56e0f31903b3f361158fc3a15b4b4a41d137d87aff6cb04bd62"),
+            ("respond", "b72c01baef4bf9645b37938afe14eb9a62234c1a51b84d4db4ea6ff14c8d24a5"),
+            ("respond_timeout", "2b46b0445f9f9c1ba3abb9992937886ec2cb5d3f3f93ece119bb614a0192728e"),
+            ("assert", "5217f1a1cd4a251d6f656efaac0aaeb2236ec85b4fb77a6d8b964896aeb491f9"),
+            ("success", "cd646920e5f4258e9701fe12aafbe414bc42222788fa9f9d46332c23211e3419"),
+            ("challenge_assert", "a6ae27428ce6d66d7b15ac1ae79b44c1a3c341dc65a71881d1886664fdd13eab"),
+            ("failure", "c8487293e0bacde7e543734ede92f38468b1b8dbb0e9b2867764cb4048fb69be"),
+            ("wrongly_challenged_0", "8199df252321a4bc1551967c8a8facdb215485ec4cfcb5ede327dc168e788898"),
+            ("wrongly_challenged_1", "8199df252321a4bc1551967c8a8facdb215485ec4cfcb5ede327dc168e788898"),
+            ("fold_0", "7b2875b1f1c8bab238ba34e23160978b16fa59f5fb09a6e9b67cb744ab0c3dd3"),
+            ("fold_3", "a4746459538ab0ac7cf83d025303a95384d3e9d65666249072872f4c510de601"),
+        ],
+    );
+}
+
+#[test]
+fn the_graph_of_a_contract_with_a_rest_and_no_equiv_is_pinned() {
+    check(
+        &graph(terms_no_equiv(7)),
+        &[
+        ("contract", "5120317dc1f0df8b878245a1eccd0ec68d61d9d3d5b2862c94c1807b659f027696c2"),
+        ("default", "7a1e1cb6bb428b594c75397c12b1a777a22943fd8dac19ecb0343d74f7c3f4c0"),
+        ("request", "f3282293114ccfa169929c1eb982d27309ed45c9f59c4c9e0c12fcaf621486e9"),
+        ("request_timeout", "da9f22f0bfc294ed0b5fa7baaeeff28b1b3ba5a02e8328e0f5126fe6a14248c3"),
+        ("respond", "eae9b01fd1b8ba34c93a65e9893419a7530242a625a2d8c5f30cb522ba0cb3b3"),
+        ("respond_timeout", "4138e7cc56de1acf37fdff8f16123f9b2c3f657671b26ef7a5c3894854f499e6"),
+        ("assert", "15b209bac547f5d71a33ba7ce4dccf78fb13c154401cb20a2aa1f5fdb735191f"),
+        ("success", "21f9fc613ac8b8bc6da5941cab197e6f3527f8e0643328c4fc557fa71b232845"),
+        ("challenge_assert", "9fd872088b259ad58c52d31ae9798c1452fa8fbaf3dd4350b86931b6ba624bcd"),
+        ("failure", "0a2a4da69ef80edb7a3a8d420e40ce0fc27187574aba9c6a61f1c3e8eaa34a0c"),
+        ("wrongly_challenged_0", "556e008726be657f6e86a36af10da313203e4e7be338b4fdb27bec088b41bea5"),
+        ("wrongly_challenged_1", "556e008726be657f6e86a36af10da313203e4e7be338b4fdb27bec088b41bea5"),
+        ("fold_0", "dbef0a1344018295b52f5b38ff8e4c24d2795fd967abf3ce7c9b3af874ab253b"),
+        ("fold_3", "3c01772045ebee31195435c43cdabd12cfd89f240ff3f8f8b9775bdd5a8892fb"),
+        ],
+    );
+}
+
+/// Only the terminals that pay a withdrawal differ: the contract, the
+/// links, the default and the folds do not depend on the payouts' layout.
+#[test]
+fn no_equiv_changes_the_payout_terminals_only() {
+    const PAYING: [&str; 4] = ["request_timeout", "respond_timeout", "success", "failure"];
+    for rest in [0, 7] {
+        let (old, new) = (table(&graph(terms(rest))), table(&graph(terms_no_equiv(rest))));
+        assert_eq!(old.len(), new.len());
+        for ((name, was), (_, now)) in old.iter().zip(&new) {
+            assert_eq!(was != now, PAYING.contains(&name.as_str()), "{name} with rest {rest}");
+        }
+    }
 }

@@ -56,10 +56,25 @@ pub struct Terms {
     /// ([`Payout::word`]).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rest: u32,
+    /// The payout's layout: unset, each output carries `equiv_b` (the
+    /// signer's second value lets the other party take it) and the
+    /// signer's reserve sits in a tree of its own; set, none does. A bit
+    /// output has its two leaves only (the signer's after `delta`, the
+    /// other's at once: a control block of 65 bytes, not up to 97), and
+    /// the signer's reserve goes to its payout address. Whoever did not
+    /// sign takes its outputs within `delta` of the payout confirming,
+    /// by the signature the payout was posted with, which the signer's
+    /// `delta` keeps it from superseding. Absent in a record, unset.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_equiv: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Terms {
@@ -100,8 +115,9 @@ pub fn bit_leaf<H: Chain>(ctx: &ContractCtx, i: u32, b_key: &WotsPublicOf<H>, wa
 /// Bit `i` of the value `signer` signed under `b_key` (a one-time key for
 /// a 4-byte word, the value big-endian): `want` 1 for Alice's leaf, 0 for
 /// the hub's. The signer's leaf waits `delta`, so that if it signed two
-/// values the other party's `equiv_b` takes the output first; the other's
-/// is immediate. Alice signs her claim `b`; a hub that proves signs what
+/// values the other party's `equiv_b` takes the output first (with
+/// [`Terms::no_equiv`], so that the other party's immediate leaf does,
+/// before the signer can supersede it); the other's is immediate. Alice signs her claim `b`; a hub that proves signs what
 /// it says she is owed, `b′` (an L2's front, `lichen_babe::graph`).
 /// Witness, wire order: the word's reveal, the spender's signature.
 pub fn bit_leaf_signed<H: Chain>(ctx: &ContractCtx, i: u32, b_key: &WotsPublicOf<H>, signer: Role, want: bool) -> Leaf {
@@ -177,10 +193,20 @@ pub fn bit_tree<H: Chain>(ctx: &ContractCtx, i: u32, b_key: &WotsPublicOf<H>) ->
     bit_tree_signed(ctx, i, b_key, Role::User)
 }
 
-/// The output for bit `i` of the value `signer` signed: Alice's leaf, the
-/// hub's, and `equiv_b`.
+/// The output for bit `i` of the value `signer` signed, with `equiv_b`
+/// ([`Terms::no_equiv`] unset): Alice's leaf, the hub's, and `equiv_b`.
 pub fn bit_tree_signed<H: Chain>(ctx: &ContractCtx, i: u32, b_key: &WotsPublicOf<H>, signer: Role) -> Result<TapTree> {
     TapTree::new(vec![bit_leaf_signed(ctx, i, b_key, signer, true), bit_leaf_signed(ctx, i, b_key, signer, false), equiv_b_leaf_signed(ctx, i, b_key, signer)])
+}
+
+/// The output for bit `i` in `t`'s layout: [`bit_tree_signed`], or with
+/// [`Terms::no_equiv`] Alice's leaf and the hub's only.
+pub fn payout_bit_tree<H: Chain>(ctx: &ContractCtx, t: &Terms, i: u32, b_key: &WotsPublicOf<H>, signer: Role) -> Result<TapTree> {
+    if t.no_equiv {
+        TapTree::new(vec![bit_leaf_signed(ctx, i, b_key, signer, true), bit_leaf_signed(ctx, i, b_key, signer, false)])
+    } else {
+        bit_tree_signed(ctx, i, b_key, signer)
+    }
 }
 
 /// `alice_reserve` on the reserve output: Alice, after `delta` (the hub's
@@ -212,7 +238,9 @@ pub fn reserve_tree<H: Chain>(ctx: &ContractCtx, t: &Terms, b_key: &WotsPublicOf
 
 /// The reserve output of a payout of a value `signer` signed: the
 /// signer's after `delta`, the other party's with `equiv_b` (index `K`,
-/// after the bit outputs', or `K + 1` with `R`).
+/// after the bit outputs', or `K + 1` with `R`). Not built with
+/// [`Terms::no_equiv`]: there the signer's reserve is paid to its payout
+/// address ([`payout_less_signed`]).
 pub fn reserve_tree_signed<H: Chain>(ctx: &ContractCtx, t: &Terms, b_key: &WotsPublicOf<H>, signer: Role) -> Result<TapTree> {
     TapTree::new(vec![reserve_leaf_signed(ctx, signer), equiv_b_leaf_signed(ctx, t.reserve_index(), b_key, signer)])
 }
@@ -254,18 +282,28 @@ pub fn payout_less<H: Chain>(ctx: &ContractCtx, t: &Terms, b_key: &WotsPublicOf<
 ///
 /// The rest of `available` (less `fee`) to the hub, if not dust.
 ///
+/// With [`Terms::no_equiv`], the bit outputs have two leaves and the
+/// signer's reserve goes to the signer's payout address, no tree: both
+/// reserves to Alice's when she signed; when the hub signed, its reserve
+/// less the floors with the rest, in one output. Nothing waits `delta` but
+/// the signer's bits.
+///
 /// Whoever did not sign must take its outputs, or post `equiv_b` with a
-/// second signed value, within `delta` of the payout confirming: after
-/// it, a signer that signed a second value can take the other's bits by
-/// its own leaves. Paying the hub's value, that duty is Alice's.
+/// second signed value (with `no_equiv`, only take them), within `delta`
+/// of the payout confirming: after it, a signer that signed a second
+/// value can take the other's bits by its own leaves. Paying the hub's
+/// value, that duty is Alice's.
 pub fn payout_less_signed<H: Chain>(ctx: &ContractCtx, t: &Terms, b_key: &WotsPublicOf<H>, signer: Role, available: Amount, fee: Amount, floors: Amount) -> Result<Vec<TxOut>> {
     let payout = t.payout();
     payout.check()?;
     let total = available.checked_sub(fee).ok_or_else(|| anyhow::anyhow!("the fee exceeds the output"))?;
     let reserves = t.reserves().checked_sub(floors).filter(|r| *r >= t.reserve_alice).ok_or_else(|| anyhow::anyhow!("the floors {floors} exceed the hub's reserve"))?;
     ensure!(total >= t.v_max() + reserves, "{total} cannot pay V_max {} and the reserves less the floors", t.v_max());
-    let mut outs: Vec<TxOut> = payout.paid_bits().map(|i| Ok(TxOut { value: t.unit * payout.bit_units(i), script_pubkey: bit_tree_signed(ctx, i, b_key, signer)?.script_pubkey() })).collect::<Result<_>>()?;
-    let reserve = |value| -> Result<TxOut> { Ok(TxOut { value, script_pubkey: reserve_tree_signed(ctx, t, b_key, signer)?.script_pubkey() }) };
+    let mut outs: Vec<TxOut> = payout.paid_bits().map(|i| Ok(TxOut { value: t.unit * payout.bit_units(i), script_pubkey: payout_bit_tree(ctx, t, i, b_key, signer)?.script_pubkey() })).collect::<Result<_>>()?;
+    let reserve = |value| -> Result<TxOut> {
+        let script_pubkey = if t.no_equiv { ctx.key(signer).payout_spk.clone() } else { reserve_tree_signed(ctx, t, b_key, signer)?.script_pubkey() };
+        Ok(TxOut { value, script_pubkey })
+    };
     match signer {
         Role::User => {
             if reserves >= ctx.params.dust {
@@ -278,7 +316,9 @@ pub fn payout_less_signed<H: Chain>(ctx: &ContractCtx, t: &Terms, b_key: &WotsPu
                 outs.push(TxOut { value: t.reserve_alice, script_pubkey: ctx.key(Role::User).payout_spk.clone() });
             }
             let hub = reserves - t.reserve_alice;
-            if hub >= ctx.params.dust {
+            // with no_equiv it would go to the hub's payout address, as the
+            // rest does: it goes with the rest, one output
+            if hub >= ctx.params.dust && !t.no_equiv {
                 outs.push(reserve(hub)?);
             }
         }
@@ -323,7 +363,7 @@ mod tests {
     /// (`lichen_payout`'s tests).
     #[test]
     fn the_terms_payout_is_theirs() {
-        let t = Terms { id: 1, unit: Amount::from_sat(512), bits: 14, low_bits: 0, deposit: 0, t_close: 0, reserve_alice: Amount::ZERO, reserve_hub: Amount::ZERO, rest: 7_054 };
+        let t = Terms { id: 1, unit: Amount::from_sat(512), bits: 14, low_bits: 0, deposit: 0, t_close: 0, reserve_alice: Amount::ZERO, reserve_hub: Amount::ZERO, rest: 7_054, no_equiv: false };
         assert_eq!(t.payout(), Payout { bits: 14, low_bits: 0, rest: 7_054 });
         assert_eq!(t.v_max_units(), 23_437);
         assert_eq!(t.v_max(), Amount::from_sat(23_437 * 512));
