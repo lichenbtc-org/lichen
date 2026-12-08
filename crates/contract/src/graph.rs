@@ -23,7 +23,7 @@ use crate::keys::{ContractCtx, ContractParams, PartyPubKeys, Role};
 use lichen_payout::Word;
 use lichen_wots::{Chain, WotsPublicOf};
 
-use crate::leaves::{bit_tree_signed, default_leaf, default_outputs, payout_less_signed, reserve_tree_signed, Terms};
+use crate::leaves::{default_leaf, default_outputs, payout_bit_tree, payout_less_signed, reserve_tree_signed, Terms};
 
 /// The fee a link pays of its own, sat/vB, out of the contract: enough to
 /// relay alone; its poster's child pays the rest.
@@ -132,7 +132,9 @@ impl<'a> Core<'a> {
     /// `b_key`, [`lichen_payout::Payout::word`]) and both reserves to Alice, the rest to the hub;
     /// `available` is what the output carries, the contract's value less
     /// the floors and anchors of the links played, which come out of the
-    /// hub's forfeited reserve (D-J2).
+    /// hub's forfeited reserve (D-J2). With [`Terms::no_equiv`], both
+    /// reserves go to Alice's payout address and the bit outputs carry no
+    /// `equiv_b`.
     pub fn pay_alice<H: Chain>(&self, b_key: &WotsPublicOf<H>, available: Amount) -> Result<Vec<TxOut>> {
         self.pay_signed(b_key, Role::User, available)
     }
@@ -146,7 +148,9 @@ impl<'a> Core<'a> {
     /// a hub that signed two values can take her bits by its own leaves
     /// (the duty the hub has on [`Core::pay_alice`]'s). The hub's reserve
     /// less the floors goes to its payout address with the rest, outside
-    /// `equiv_b`, when it is dust.
+    /// `equiv_b`, when it is dust. With [`Terms::no_equiv`], it always
+    /// goes to its payout address, and no output has `equiv_b`: Alice's
+    /// duty is only to take her bits.
     pub fn pay_reduced<H: Chain>(&self, hub_b: &WotsPublicOf<H>, available: Amount) -> Result<Vec<TxOut>> {
         self.pay_signed(hub_b, Role::Hub, available)
     }
@@ -159,9 +163,11 @@ impl<'a> Core<'a> {
     /// signed, not as [`lichen_payout::Payout::word`] would make it of what it counts): for
     /// each bit of the word with an output, the set ones Alice's and the
     /// clear ones the hub's;
-    /// and the signer's reserve output, if any (none when dust). The signer's wait `delta`
-    /// (the other's window on a second signed value); the other's don't.
-    /// In output order; an output not of its script (none paid) is
+    /// and the signer's reserve output, if any (none when dust, nor with
+    /// [`Terms::no_equiv`]: it is paid to the signer's address, nothing to
+    /// sweep). The signer's wait `delta` (the other's window on a second
+    /// signed value, or with `no_equiv` to take its own); the other's
+    /// don't. In output order; an output not of its script (none paid) is
     /// skipped. Not the other party's outputs by `equiv_b`.
     pub fn owned<H: Chain>(&self, payout: &Transaction, key: &WotsPublicOf<H>, signer: Role, value: Word, party: Role) -> Result<Vec<Owned>> {
         let (t, ctx) = (self.terms, self.ctx());
@@ -173,10 +179,10 @@ impl<'a> Core<'a> {
             let set = value.is_set(i);
             if set == (party == Role::User) {
                 let name = if set { format!("alice_bit_{i}") } else { format!("hub_bit_{i}") };
-                outs.push((i - t.low_bits, bit_tree_signed(&ctx, i, key, signer)?, name, true));
+                outs.push((i - t.low_bits, payout_bit_tree(&ctx, t, i, key, signer)?, name, true));
             }
         }
-        if party == signer {
+        if party == signer && !t.no_equiv {
             let bits = paid.len() as u32;
             let (vout, name) = match signer {
                 Role::User => (bits, "alice_reserve"),
