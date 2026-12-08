@@ -11,8 +11,8 @@
 //!
 //! On a mismatch the test prints the whole table as it now is.
 
-use lichen_babe::graph::{link_leaf, Front, FrontLink, Graph, Payout, Tail, Windows};
-use lichen_babe::reveal::{AdaptorKeys, LamportKey};
+use lichen_babe::graph::{link_leaf, Front, FrontLink, Graph, Payout, Pi1, Tail, Windows};
+use lichen_babe::reveal::{AdaptorKeys, LamportKey, WotsKey};
 use lichen_babe::setup::DIGITS;
 use lichen_btc::bitcoin::{Amount, OutPoint, ScriptBuf, TxOut, Txid};
 use lichen_btc::keys::Seed;
@@ -77,7 +77,7 @@ impl Front for TwoLinks {
     }
 }
 
-fn graph(terms: Terms) -> Graph {
+fn graph_with(terms: Terms, pi1: Pi1) -> Graph {
     let alice = PartyKeys::from_seed(Role::User, Seed::from_label("alice"));
     let hub = PartyKeys::from_seed(Role::Hub, Seed::from_label("hub"));
     let front = TwoLinks {
@@ -89,8 +89,13 @@ fn graph(terms: Terms) -> Graph {
         close: alice.public().payout_spk,
     };
     let seed = Seed::from_label("hub/prover");
-    let tail = Tail { lamport: LamportKey::new(&seed, DIGITS).public(), adaptor: AdaptorKeys::new(&seed, DIGITS).public(), hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 }, pair: false };
+    let tail = Tail { pi1, adaptor: AdaptorKeys::new(&seed, DIGITS).public(), hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 } };
     Graph::new(Box::new(front), tail).unwrap()
+}
+
+fn graph(terms: Terms) -> Graph {
+    let seed = Seed::from_label("hub/prover");
+    graph_with(terms, Pi1::Lamport { key: LamportKey::new(&seed, DIGITS).public(), pair: false })
 }
 
 /// Bits from 0, no rest; and from bit 2 with a rest, the contract of any
@@ -202,4 +207,40 @@ fn a_contract_without_a_user_reserve_has_no_dust_output() {
             }
         }
     }
+}
+
+/// π1 under a Winternitz key: the graph up to `respond`'s output (what the
+/// user and the first links commit to) is the Lamport graph's; `respond`'s
+/// output holds `assert`'s leaf, so it and every transaction after differ.
+#[test]
+fn the_graph_with_a_winternitz_pi1_is_pinned() {
+    let wots = graph_with(terms(0), Pi1::Wots(WotsKey::new(&Seed::from_label("hub/prover")).public()));
+    let (lamport_rows, wots_rows) = (table(&graph(terms(0))), table(&wots));
+    let same = ["contract", "default", "request", "request_timeout", "fold_0", "fold_3"];
+    let differ = ["respond", "respond_timeout", "assert", "success", "challenge_assert", "failure", "wrongly_challenged_0", "wrongly_challenged_1"];
+    assert_eq!(lamport_rows.len(), same.len() + differ.len());
+    for ((name, l), (wname, w)) in lamport_rows.iter().zip(&wots_rows) {
+        assert_eq!(name, wname);
+        assert_eq!(l == w, same.contains(&name.as_str()), "{name}");
+        assert!(same.contains(&name.as_str()) || differ.contains(&name.as_str()), "{name}");
+    }
+    check(
+        &wots,
+        &[
+            ("contract", "5120317dc1f0df8b878245a1eccd0ec68d61d9d3d5b2862c94c1807b659f027696c2"),
+            ("default", "31d31d7e09fa7b4f1d54c26fcb1232445c99e67fb0ce9bbf0e6b75a74a45e91e"),
+            ("request", "402a77a0a23e9a20aa6bfa3519dd8624c4567049f63fcf45f71b5b2696241c85"),
+            ("request_timeout", "32b80cc82f58c0c451afd10fb839f8263ce06c8095875d868137fc96b1ed84cd"),
+            ("respond", "8bb3de3efe8fc204fa7044980d2d8dca41252b553c33bb9bf2e39043c2d0d64f"),
+            ("respond_timeout", "21cb425b8c4d26bc2bbc635d6290f5de6a52b9ea10bb3032ecb69e00ad368d7a"),
+            ("assert", "dbae7b2c9d7cb501be256395f3be3acbdfc55682d012904c08c6350f374f6c38"),
+            ("success", "04406c67f44565506bdb03565bc956ce858d47f9dc8dd6d3e2f7d9a193c87979"),
+            ("challenge_assert", "db967b0dbd95e2119fe60169018fce898b611223e9cfc20b7f3ec8a699b28ae5"),
+            ("failure", "69f07f2271f6116c827d82d394fa288a46b6515532cc59726ab6f2ebf1720ed3"),
+            ("wrongly_challenged_0", "01bd26beacb7ac54491f438e75581a8eb5d69d3996edc40ba7e8388490f0d50c"),
+            ("wrongly_challenged_1", "01bd26beacb7ac54491f438e75581a8eb5d69d3996edc40ba7e8388490f0d50c"),
+            ("fold_0", "7b2875b1f1c8bab238ba34e23160978b16fa59f5fb09a6e9b67cb744ab0c3dd3"),
+            ("fold_3", "a4746459538ab0ac7cf83d025303a95384d3e9d65666249072872f4c510de601"),
+        ],
+    );
 }

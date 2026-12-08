@@ -15,6 +15,15 @@
 //! ([`extract`]). Each secret adapts exactly one pre-signature, under a
 //! key used for nothing else.
 //!
+//! Under a Winternitz key ([`WotsKey`], [`crate::graph::Pi1::Wots`]) the
+//! hub signs the same digits as 127 four-bit ones and a checksum; the
+//! leaf ([`wots_reveal_verify`]) verifies the copied signature, checksum
+//! included, and splits each digit into the two 2-bit ones it selects keys
+//! with. `assert` is 4.3 kvB smaller and `challenge_assert` 3.7 kvB, and π1 can't be forged by
+//! hashing a digit forward. The dealing, adaptor keys and pre-signatures
+//! are the same. What reads a posted signature must read it as the script
+//! does ([`script_digit`]).
+//!
 //! Two bits a step, so that the leaf's witness fits tapscript's initial
 //! stack (1,000 elements, BIP 342): a preimage and a signature a digit,
 //! 508 for π1's 254 digits, and the leaf's own two signatures. Bit by bit
@@ -28,8 +37,9 @@ use lichen_btc::keys::{xonly, Seed};
 use lichen_btc::script::BuilderExt;
 use lichen_btc::secp256k1::{schnorr, Keypair, Message, PublicKey, SecretKey, XOnlyPublicKey};
 use lichen_btc::{hash160, Hash160};
+use lichen_wots::{WotsExt, WotsParams, WotsPublic, WotsSecret, WotsSig};
 
-use crate::setup::{Secret, VALUES};
+use crate::setup::{Secret, DIGITS, VALUES};
 use crate::vsss::Dealing;
 
 /// A Lamport preimage (`OP_HASH160`).
@@ -147,6 +157,11 @@ pub fn reveal_args(preimages: &[Preimage], sigs: &[schnorr::Signature]) -> Vec<V
     preimages.iter().zip(sigs).flat_map(|(p, s)| [p.to_vec(), s.as_ref().to_vec()]).collect()
 }
 
+/// The secret a digit's completed signature `sig` reveals, for `value`.
+fn secret_of(presig: &[AdaptorSig; VALUES], value: u8, sig: &[u8]) -> Option<Secret> {
+    Some(adaptor_extract(&presig[value as usize], &schnorr::Signature::from_slice(sig).ok()?)?.secret_bytes())
+}
+
 /// The hub's reading of a posted `challenge_assert`: the reveal's elements,
 /// in consumption order, give each digit's value and its secret.
 pub fn extract(lamport: &LamportPub, presigs: &[[AdaptorSig; VALUES]], args: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<Secret>)> {
@@ -158,9 +173,221 @@ pub fn extract(lamport: &LamportPub, presigs: &[[AdaptorSig; VALUES]], args: &[V
         .enumerate()
         .map(|(d, (pair, s))| {
             let v = lamport.read(d, &pair[0])?;
-            let t = adaptor_extract(&s[v as usize], &schnorr::Signature::from_slice(&pair[1]).ok()?)?;
-            Some((v, t.secret_bytes()))
+            Some((v, secret_of(s, v, &pair[1])?))
         })
         .collect::<Option<Vec<_>>>()
         .map(|vs| vs.into_iter().unzip())
+}
+
+// ----- π1 under a Winternitz key -----
+
+/// π1's 254 two-bit digits as a Winternitz message: paired into 127
+/// nibbles (`4·d[2n] + d[2n+1]`) and a nibble of 0, 64 bytes, high nibble
+/// first.
+pub const WOTS_BYTES: u32 = 64;
+const NIBBLES: usize = DIGITS / 2;
+
+/// The parameters of π1's Winternitz key: 128 message digits and 3 of
+/// checksum.
+pub fn wots_params() -> WotsParams {
+    WotsParams::for_bytes(WOTS_BYTES)
+}
+
+fn nibbles_to_msg(digits: &[u8]) -> Vec<u8> {
+    let mut nib: Vec<u8> = digits.chunks(2).map(|p| 4 * p[0] + p[1]).collect();
+    nib.push(0);
+    nib.chunks(2).map(|p| (p[0] << 4) | p[1]).collect()
+}
+
+/// The prover's (the hub's) one-time Winternitz key for π1, in place of
+/// the [`LamportKey`].
+pub struct WotsKey(WotsSecret);
+
+impl WotsKey {
+    pub fn new(seed: &Seed) -> WotsKey {
+        WotsKey(WotsSecret::from_entropy(wots_params(), seed.derive_bytes("babe/wots/pi1")[..32].try_into().unwrap()))
+    }
+
+    pub fn public(&self) -> WotsPublic {
+        self.0.public()
+    }
+
+    /// The signature on `digits` (π1's, each below 4): its witness
+    /// elements in consumption order.
+    pub fn sign(&self, digits: &[u8]) -> Vec<Vec<u8>> {
+        assert!(digits.len() == DIGITS && digits.iter().all(|d| *d < VALUES as u8), "π1's digits");
+        self.0.sign(&nibbles_to_msg(digits)).expect("a message of the key's size").consumption_order()
+    }
+}
+
+/// A signature's digit as the verifying script reads its witness item: a
+/// number of at most 4 bytes, little-endian, its sign the last byte's top
+/// bit, minimal or not (consensus doesn't require it in tapscript), then
+/// `OP_MIN 15`. So `[0x10]` is 15, as are all positives above it, and
+/// `[0x80]`, negative zero, is 0. None where the script fails: a negative
+/// digit, or an item longer than a number.
+///
+/// A relayer or a miner can re-encode a digit without changing the txid, so
+/// every reader of a posted signature decodes with this.
+pub fn script_digit(item: &[u8]) -> Option<u8> {
+    let Some((&last, rest)) = item.split_last() else {
+        return Some(0);
+    };
+    if item.len() > 4 {
+        return None;
+    }
+    if last & 0x80 != 0 {
+        return (last == 0x80 && rest.iter().all(|b| *b == 0)).then_some(0);
+    }
+    let value = item.iter().rev().fold(0u32, |v, b| (v << 8) | u32::from(*b));
+    Some(value.min(15) as u8)
+}
+
+/// The signature `args` (consumption order) is under `pk`, as the script
+/// reads it: its digits through [`script_digit`], then every chain and the
+/// checksum on them. The signature as the script saw it, so its
+/// [`WotsSig::consumption_order`] is the canonical encoding (minimal
+/// digits), the one to copy into a challenge.
+pub fn read_wots(pk: &WotsPublic, args: &[Vec<u8>]) -> Option<WotsSig> {
+    let n = pk.params.total_digits() as usize;
+    if pk.params != wots_params() || pk.digits.len() != n || args.len() != 2 * n {
+        return None;
+    }
+    let mut digits = vec![0u8; n];
+    let mut hashes = Vec::with_capacity(n);
+    for (i, d) in digits.iter_mut().enumerate() {
+        let k = 2 * (n - 1 - i);
+        *d = script_digit(&args[k])?;
+        hashes.push(args[k + 1][..].try_into().ok()?);
+    }
+    let sig = WotsSig { params: pk.params, hashes, digits };
+    pk.verify(&sig).ok()?;
+    Some(sig)
+}
+
+/// π1's 254 two-bit digits a signature commits to.
+pub fn wots_digits(sig: &WotsSig) -> Vec<u8> {
+    sig.digits[..NIBBLES].iter().flat_map(|n| [n / 4, n % 4]).collect()
+}
+
+/// `[.., v]` to `[.., keys[v]]`, `v` in 0..4.
+fn select(b: Builder, keys: &[XOnlyPublicKey; VALUES]) -> Builder {
+    let b = keys.iter().rev().fold(b, |b, k| b.push_x_only_key(k));
+    b.push_int(VALUES as i64).push_opcode(OP_ROLL).push_opcode(OP_ROLL).push_opcode(OP_TOALTSTACK).push_opcode(OP_2DROP).push_opcode(OP_DROP).push_opcode(OP_FROMALTSTACK)
+}
+
+/// `[.., d]` to `[.., hi, lo]`, `d = 4·hi + lo`, `d` in 0..16.
+fn split(b: Builder) -> Builder {
+    let b = b.push_opcode(OP_DUP).push_int(4).push_opcode(OP_GREATERTHANOREQUAL);
+    let b = b.push_opcode(OP_OVER).push_int(8).push_opcode(OP_GREATERTHANOREQUAL).push_opcode(OP_ADD);
+    let b = b.push_opcode(OP_OVER).push_int(12).push_opcode(OP_GREATERTHANOREQUAL).push_opcode(OP_ADD);
+    b.push_opcode(OP_TUCK).push_opcode(OP_DUP).push_opcode(OP_ADD).push_opcode(OP_DUP).push_opcode(OP_ADD).push_opcode(OP_SUB)
+}
+
+/// `challenge_assert`'s reveal under a Winternitz key: the copied signature
+/// verified again (checksum included, as `assert` verified it, so a digit
+/// hashed forward to select another key fails), the padding digit dropped,
+/// the 127 digits parked on the altstack (`d_0` on top); then each digit's
+/// two 2-bit halves select the keys whose signatures follow in the witness.
+pub fn wots_reveal_verify(b: Builder, pk: &WotsPublic, keys: &[[XOnlyPublicKey; VALUES]]) -> Builder {
+    assert!(pk.params == wots_params() && keys.len() == DIGITS, "π1's key, a key set a digit");
+    let b = (0..NIBBLES).fold(b.wots_verify(pk).push_opcode(OP_DROP), |b, _| b.push_opcode(OP_TOALTSTACK));
+    (0..NIBBLES).fold(b, |b, n| {
+        let b = split(b.push_opcode(OP_FROMALTSTACK)).push_opcode(OP_TOALTSTACK);
+        let b = select(b, &keys[2 * n]).push_opcode(OP_CHECKSIGVERIFY);
+        select(b.push_opcode(OP_FROMALTSTACK), &keys[2 * n + 1]).push_opcode(OP_CHECKSIGVERIFY)
+    })
+}
+
+/// The Winternitz reveal's witness elements, in consumption order: the
+/// signature copied from `assert` (canonically encoded), then each digit's
+/// completed signature.
+pub fn reveal_args_wots(sig: &WotsSig, sigs: &[schnorr::Signature]) -> Vec<Vec<u8>> {
+    sig.consumption_order().into_iter().chain(sigs.iter().map(|s| s.as_ref().to_vec())).collect()
+}
+
+/// [`extract`] for a Winternitz reveal: the signature (read as the script
+/// did, [`read_wots`]) gives each digit's value, the completed signature
+/// after it its secret.
+pub fn extract_wots(pk: &WotsPublic, presigs: &[[AdaptorSig; VALUES]], args: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<Secret>)> {
+    let n = 2 * pk.params.total_digits() as usize;
+    if presigs.len() != DIGITS || args.len() != n + DIGITS {
+        return None;
+    }
+    let digits = wots_digits(&read_wots(pk, &args[..n])?);
+    let secrets = digits.iter().zip(presigs).zip(&args[n..]).map(|((v, p), s)| secret_of(p, *v, s)).collect::<Option<Vec<_>>>()?;
+    Some((digits, secrets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_digit_is_read_as_the_script_reads_it() {
+        // 15 and what the script clamps to it
+        for item in [&[0x0f][..], &[0x10], &[0x7f], &[0x0f, 0x00], &[0xff, 0xff, 0xff, 0x7f], &[0x0f, 0x00, 0x00, 0x00]] {
+            assert_eq!(script_digit(item), Some(15), "{item:?}");
+        }
+        // zero, however it is written: CScriptNum reads [0x80] (negative zero) as 0
+        for item in [&[][..], &[0x00], &[0x80], &[0x00, 0x80], &[0, 0, 0, 0x80]] {
+            assert_eq!(script_digit(item), Some(0), "{item:?}");
+        }
+        assert_eq!(script_digit(&[7]), Some(7));
+        assert_eq!(script_digit(&[0x01, 0x00]), Some(1));
+        // where the script fails: negative (OP_PICK of a negative index), or longer than a number (OP_MIN)
+        for item in [&[0x8f][..], &[0x81], &[0x01, 0x80], &[0xff, 0xff, 0xff, 0xff], &[0x0f, 0, 0, 0, 0], &[0, 0, 0, 0, 0]] {
+            assert_eq!(script_digit(item), None, "{item:?}");
+        }
+    }
+
+    #[test]
+    fn digits_pair_into_nibbles_and_back() {
+        let digits: Vec<u8> = (0..DIGITS).map(|i| ((i * 7 + i / 3) % 4) as u8).collect();
+        let msg = nibbles_to_msg(&digits);
+        assert_eq!(msg.len(), WOTS_BYTES as usize);
+        assert_eq!(msg[63] & 0xf, 0, "a nibble of padding");
+        let key = WotsKey::new(&Seed::from_label("hub"));
+        let sig = read_wots(&key.public(), &key.sign(&digits)).unwrap();
+        assert_eq!(wots_digits(&sig), digits);
+        assert_eq!(sig.message(), msg);
+        // the extreme digits
+        for v in [0, 3] {
+            let all = vec![v; DIGITS];
+            assert_eq!(wots_digits(&read_wots(&key.public(), &key.sign(&all)).unwrap()), all);
+        }
+    }
+
+    #[test]
+    fn a_signature_is_read_as_the_script_reads_it_and_no_other() {
+        let key = WotsKey::new(&Seed::from_label("hub"));
+        let pk = key.public();
+        let digits: Vec<u8> = (0..DIGITS).map(|i| (i % 4) as u8).collect();
+        let sig = key.sign(&digits);
+        let canonical = read_wots(&pk, &sig).unwrap();
+        assert_eq!(canonical.consumption_order(), sig, "a signature from the key is canonical");
+        // every digit element re-encoded (15 as 0x10, others non-minimally, zero as negative zero)
+        let reencoded: Vec<Vec<u8>> = sig
+            .iter()
+            .enumerate()
+            .map(|(i, e)| match (i % 2, e.as_slice()) {
+                (1, _) => e.clone(),
+                (_, []) => vec![0x80],
+                (_, [15]) => vec![0x10],
+                (_, [v]) => vec![*v, 0],
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(read_wots(&pk, &reencoded).unwrap(), canonical);
+        // a digit the script fails on, or a forged one, isn't read
+        let one = sig.iter().position(|e| e == &[1]).unwrap();
+        assert!(one % 2 == 0);
+        for bad in [vec![0x81], vec![1, 0, 0, 0, 0], vec![2]] {
+            let mut s = sig.clone();
+            s[one] = bad;
+            assert!(read_wots(&pk, &s).is_none());
+        }
+        assert!(read_wots(&pk, &sig[2..]).is_none());
+        assert!(read_wots(&WotsKey::new(&Seed::from_label("another")).public(), &sig).is_none());
+    }
 }
