@@ -8,7 +8,8 @@
 //!
 //! 1. **`POST /hp/setup`** ([`HpSetupRequest`]): the hub fixes the
 //!    statement's terms (the L2's, in `l2`) and gives its prover's keys, a
-//!    Lamport key for π1 and adaptor keys ([`HpSetup`]).
+//!    Winternitz key for π1 (a Lamport one to a user who didn't ask) and
+//!    adaptor keys ([`HpSetup`]).
 //! 2. **`POST /hp/commit`** ([`HpCommit`]): the user, having fixed her
 //!    keys for the dispute (the L2's, in `keys`, so the journal), dealt the
 //!    input secrets and built `N` instances, commits to them; the hub
@@ -27,10 +28,12 @@ use anyhow::{ensure, Context, Result};
 use bitcoin::secp256k1::XOnlyPublicKey;
 use bitcoin::Amount;
 use lichen_babe::graph::{Graph, Payout, Windows};
-use lichen_babe::reveal::LamportPub;
+use lichen_babe::graph::Pi1;
+use lichen_babe::reveal::{extract, extract_wots, wots_params, LamportPub};
 use lichen_babe::setup::{Hash, DIGITS, VALUES};
 use lichen_babe::statement::Kind;
 use lichen_contract::Presign;
+use lichen_wots::WotsPublic;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +41,9 @@ use crate::setup::Opened;
 use crate::{feerate, terminal_fee, Net, Presig, Record, Statement};
 
 /// The user asks for a setup (`POST /hp/setup`), once she has paid her
-/// deposit for contract `cid`; `l2`, the L2's terms she asks for.
+/// deposit for contract `cid`; `l2`, the L2's terms she asks for. `wots`:
+/// she takes a Winternitz key for π1 (a hub that doesn't know the flag
+/// answers with a Lamport key, which she takes too).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HpSetupRequest {
     pub cid: u32,
@@ -46,10 +51,14 @@ pub struct HpSetupRequest {
     pub unit: u64,
     #[serde(default)]
     pub l2: serde_json::Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wots: bool,
 }
 
 /// The hub's setup: the cut-and-choose (`n` instances, `m` kept), its
-/// keys as the prover, and the statement's terms (the L2's, in `l2`).
+/// keys as the prover, and the statement's terms (the L2's, in `l2`). π1's
+/// key is one of two: a Lamport key (`lamport` of every digit, no `wots`), or
+/// a Winternitz key (`wots`, `lamport` empty).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HpSetup {
     pub cid: u32,
@@ -58,9 +67,28 @@ pub struct HpSetup {
     pub unit: u64,
     pub deposit: bitcoin::OutPoint,
     pub lamport: LamportPub,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_wots")]
+    pub wots: Option<WotsPublic>,
     pub adaptor: Vec<[XOnlyPublicKey; VALUES]>,
     #[serde(default)]
     pub l2: serde_json::Value,
+}
+
+/// An optional Winternitz key, as [`lichen_babe::hexbytes::wots`] writes it.
+mod opt_wots {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(k: &Option<WotsPublic>, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct W<'a>(#[serde(with = "lichen_babe::hexbytes::wots")] &'a WotsPublic);
+        k.as_ref().map(W).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<WotsPublic>, D::Error> {
+        #[derive(Deserialize)]
+        struct W(#[serde(with = "lichen_babe::hexbytes::wots")] WotsPublic);
+        Ok(Option::<W>::deserialize(d)?.map(|w| w.0))
+    }
 }
 
 /// The user's commitment to her instances (`POST /hp/commit`): her keys
@@ -103,8 +131,12 @@ pub struct HpOffer {
 /// (`l2`: the statement's terms, both parties' keys for the front).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HpKeys {
-    /// The hub's Lamport key for π1 and its adaptor keys.
+    /// The hub's key for π1, Lamport (`hub_lamport` of every digit, no
+    /// `hub_wots`: every record made before Winternitz) or Winternitz
+    /// (`hub_wots`, `hub_lamport` empty), and its adaptor keys.
     pub hub_lamport: LamportPub,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_wots")]
+    pub hub_wots: Option<WotsPublic>,
     pub hub_adaptor: Vec<[XOnlyPublicKey; VALUES]>,
     /// The cut-and-choose: `n` instances, those kept, and their
     /// hashlocks.
@@ -127,10 +159,25 @@ impl HpKeys {
     pub fn l2<T: DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_value(self.l2.clone()).context("the contract's L2 keys")
     }
+    /// How the hub signs π1: Winternitz where the contract has its key,
+    /// else Lamport.
+    pub fn pi1(&self) -> Pi1 {
+        match &self.hub_wots {
+            Some(pk) => Pi1::Wots(pk.clone()),
+            None => Pi1::Lamport(self.hub_lamport.clone()),
+        }
+    }
+    /// What her challenge reveals, as the hub reads it from the posted
+    /// `args`: π1's digits and the secrets of her completions of `presigs`.
+    pub fn extract(&self, presigs: &[[lichen_btc::adaptor::AdaptorSig; VALUES]], args: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<lichen_babe::setup::Secret>)> {
+        match &self.hub_wots {
+            Some(pk) => extract_wots(pk, presigs, args),
+            None => extract(&self.hub_lamport, presigs, args),
+        }
+    }
     /// BABE's tail of the graph.
     pub fn tail(&self) -> lichen_babe::graph::Tail {
-        let pi1 = lichen_babe::graph::Pi1::Lamport(self.hub_lamport.clone());
-        lichen_babe::graph::Tail { pi1, adaptor: self.hub_adaptor.clone(), hmsg: self.hmsg.clone(), windows: self.hp_windows }
+        lichen_babe::graph::Tail { pi1: self.pi1(), adaptor: self.hub_adaptor.clone(), hmsg: self.hmsg.clone(), windows: self.hp_windows }
     }
 }
 
@@ -175,9 +222,15 @@ pub fn check_commit(c: &HpCommit, n: u32) -> Result<()> {
     Ok(())
 }
 
-/// The keys of a setup: a Lamport and an adaptor key set per digit.
+/// The keys of a setup: π1's key, exactly one of a Lamport key of a key a
+/// digit and a Winternitz key (of π1's parameters, the Lamport one empty),
+/// and an adaptor key set per digit.
 pub fn check_setup(s: &HpSetup) -> Result<()> {
-    ensure!(s.lamport.0.len() == DIGITS && s.adaptor.len() == DIGITS, "a Lamport and an adaptor key set per digit of π1");
+    let pi1 = match &s.wots {
+        None => s.lamport.0.len() == DIGITS,
+        Some(pk) => s.lamport.0.is_empty() && pk.params == wots_params() && pk.digits.len() == pk.params.total_digits() as usize,
+    };
+    ensure!(pi1 && s.adaptor.len() == DIGITS, "π1's key (a Lamport one or a Winternitz one, not both) and an adaptor key set per digit of π1");
     ensure!(s.m >= 1 && s.m < s.n, "a cut-and-choose keeping {} of {}", s.m, s.n);
     Ok(())
 }
@@ -227,17 +280,103 @@ impl Disputed {
     pub fn last_front(&self) -> Result<&'static str> {
         self.graph.front_names()?.pop().context("an empty front")
     }
-    /// What `assert` put on chain: π1's digits (read under the hub's
-    /// Lamport key) and their preimages.
+    /// What `assert` put on chain: π1's digits (read under the hub's key)
+    /// and the signature they are read from, to copy into her challenge.
     pub fn asserted(&self, assert: &bitcoin::Transaction) -> Result<crate::setup::Asserted> {
-        let args = crate::setup::link_args(assert);
-        let signed = Graph::read_assert(&args).context("assert's arguments")?;
-        let lichen_babe::graph::Pi1::Lamport(lamport) = &self.graph.tail.pi1 else {
-            anyhow::bail!("a graph asserting π1 under a Lamport key");
-        };
-        let preimages: Vec<lichen_babe::reveal::Preimage> = signed.iter().map(|a| a[..].try_into().context("a preimage's length")).collect::<Result<_>>()?;
-        let digits: Vec<u8> = preimages.iter().enumerate().map(|(d, p)| lamport.read(d, p).context("a preimage of no digit")).collect::<Result<_>>()?;
-        let bits: Vec<bool> = digits.iter().flat_map(|v| [v & 1 == 1, v & 2 == 2]).collect();
-        Ok(crate::setup::Asserted { digits, bits, preimages })
+        crate::setup::Asserted::read(&self.graph.tail.pi1, &crate::setup::link_args(assert))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lichen_babe::reveal::{LamportKey, WotsKey};
+    use lichen_btc::keys::Seed;
+
+    fn adaptor() -> Vec<[XOnlyPublicKey; VALUES]> {
+        lichen_babe::reveal::AdaptorKeys::new(&Seed::from_label("hub"), DIGITS).public()
+    }
+    fn setup(lamport: LamportPub, wots: Option<WotsPublic>) -> HpSetup {
+        HpSetup { cid: 1, n: 4, m: 2, unit: 1_000, deposit: bitcoin::OutPoint::null(), lamport, wots, adaptor: adaptor(), l2: serde_json::Value::Null }
+    }
+    fn lamport() -> LamportPub {
+        LamportKey::new(&Seed::from_label("hub"), DIGITS).public()
+    }
+    fn wots() -> WotsPublic {
+        WotsKey::new(&Seed::from_label("hub")).public()
+    }
+    fn keys(s: HpSetup) -> HpKeys {
+        HpKeys { hub_lamport: s.lamport, hub_wots: s.wots, hub_adaptor: s.adaptor, n: 4, kept: vec![1, 2], hmsg: vec![[1; 32], [2; 32]], hp_windows: Windows { delta2: 3, delta1: 3 }, deposit: s.deposit, hub_presigs: vec![], l2: serde_json::Value::Null }
+    }
+
+    /// A setup has exactly one key for π1, whole: a Lamport one of every
+    /// digit, or a Winternitz one of π1's parameters beside an empty Lamport.
+    #[test]
+    fn a_setup_has_one_key_for_pi1() {
+        check_setup(&setup(lamport(), None)).unwrap();
+        check_setup(&setup(LamportPub(vec![]), Some(wots()))).unwrap();
+        assert!(check_setup(&setup(lamport(), Some(wots()))).is_err(), "both");
+        assert!(check_setup(&setup(LamportPub(vec![]), None)).is_err(), "neither");
+        let short = LamportPub(lamport().0[..DIGITS - 1].to_vec());
+        assert!(check_setup(&setup(short, None)).is_err(), "a Lamport key short of a digit");
+        let mut other = wots();
+        other.params = lichen_wots::WotsParams::for_bytes(32);
+        assert!(check_setup(&setup(LamportPub(vec![]), Some(other))).is_err(), "a Winternitz key of other parameters");
+        let mut cut = wots();
+        cut.digits.pop();
+        assert!(check_setup(&setup(LamportPub(vec![]), Some(cut))).is_err(), "a Winternitz key short of a chain");
+    }
+
+    /// What a hub or a wallet of before Winternitz wrote or sends has no
+    /// `wots` field and reads as Lamport, its graph unchanged; a Lamport
+    /// setup or record is written without it, as before; both variants
+    /// round trip, a record's keys flattened into it as they are.
+    #[test]
+    fn a_record_without_the_key_is_lamport() {
+        let old = serde_json::to_value(setup(lamport(), None)).unwrap();
+        assert!(!old.as_object().unwrap().contains_key("wots"));
+        let s: HpSetup = serde_json::from_value(old).unwrap();
+        assert!(s.wots.is_none() && s.lamport == lamport());
+        let k = keys(s);
+        let text = serde_json::to_string(&k).unwrap();
+        assert!(!text.contains("hub_wots"));
+        // the field names and shapes of before
+        let mut old: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.keys().cloned().collect::<std::collections::BTreeSet<_>>(), ["deposit", "hmsg", "hp_windows", "hub_adaptor", "hub_lamport", "hub_presigs", "kept", "l2", "n"].map(String::from).into());
+        old.remove("hub_presigs");
+        let back: HpKeys = serde_json::from_value(old.into()).unwrap();
+        assert_eq!(back.pi1(), Pi1::Lamport(lamport()));
+        assert_eq!(back.tail().pi1, k.tail().pi1);
+
+        #[derive(Serialize, Deserialize)]
+        struct Record {
+            cid: u32,
+            #[serde(flatten)]
+            dispute: HpKeys,
+        }
+        for k in [k, keys(setup(LamportPub(vec![]), Some(wots())))] {
+            let was = k.pi1();
+            let text = serde_json::to_string(&Record { cid: 7, dispute: k }).unwrap();
+            let r: Record = serde_json::from_str(&text).unwrap();
+            assert_eq!((r.cid, r.dispute.pi1()), (7, was));
+        }
+        assert!(matches!(keys(setup(LamportPub(vec![]), Some(wots()))).pi1(), Pi1::Wots(_)));
+    }
+
+    /// The request's flag is written only when set, so a hub of before reads
+    /// the request it always did; a request without it is a Lamport one.
+    #[test]
+    fn a_request_without_the_flag_asks_for_lamport() {
+        let req = |wots| HpSetupRequest { cid: 1, deposit: bitcoin::OutPoint::null(), unit: 1_000, l2: serde_json::Value::Null, wots };
+        assert!(!serde_json::to_string(&req(false)).unwrap().contains("wots"));
+        assert!(serde_json::to_string(&req(true)).unwrap().contains(r#""wots":true"#));
+        let old = serde_json::to_value(req(false)).unwrap();
+        assert!(!serde_json::from_value::<HpSetupRequest>(old).unwrap().wots);
+        // a hub of before answers a Lamport setup, and the wallet takes it
+        let text = serde_json::to_string(&setup(lamport(), None)).unwrap();
+        check_setup(&serde_json::from_str(&text).unwrap()).unwrap();
+        // a Winternitz one carries the key for an old wallet to refuse: its Lamport key is empty
+        let w: serde_json::Value = serde_json::to_value(setup(LamportPub(vec![]), Some(wots()))).unwrap();
+        assert_eq!(w["lamport"].as_array().unwrap().len(), 0);
     }
 }

@@ -94,7 +94,8 @@ alone after `timeout` (her refund). The wallet waits for it to confirm.
 **Alice → hub** (`HpSetupRequest`): `cid`, `deposit` (the coin's
 outpoint), `unit`, and **[L2]** `l2`, the statement's terms she asks
 (`WalletL2::setup_terms`; Lexit: the deployment, a checkpoint, `from`,
-`drift`).
+`drift`), and `wots` (a wallet sets it, written only when true: it takes a
+Winternitz key for π1, 131 chains, in place of the Lamport one).
 
 **Hub checks** a deposit was asked for `cid`, the coin is to its address,
 confirmed, unspent and not near its refund; **[L2]** checks and completes
@@ -105,13 +106,15 @@ the terms (`HubL2::setup_terms`, "the hub's own added").
 | field | what | size |
 |---|---|---|
 | `n`, `m` | the cut-and-choose: 78 instances, 10 kept | |
-| `lamport` | the hub's one-time Lamport key for π1: 4 hashes a digit | 254 × 4 × 20 B ≈ 20 KB |
+| `lamport` | the hub's one-time Lamport key for π1: 4 hashes a digit (empty when `wots` is) | 254 × 4 × 20 B ≈ 20 KB |
+| `wots` | the Winternitz key for π1, in place of `lamport`, if she asked (absent from a hub that predates it and from every record before) | 131 × 20 B ≈ 2.6 KB |
 | `adaptor` | the hub's one-time adaptor keys: one a digit and value | 254 × 4 × 32 B ≈ 33 KB |
 | `l2` | the statement's terms, as fixed | |
 
 The hub **stores** this (`hp/<cid>.json`) and answers the same again.
 
-**Alice checks** the setup is for her cid, unit and deposit; a Lamport and
+**Alice checks** the setup is for her cid, unit and deposit; exactly one π1 key
+(a Lamport key of every digit, or a Winternitz one of π1's parameters), and an
 adaptor key set per digit; `log2 C(n, m)` ≥ the network's minimum (about 40
 bits for 78/10); **[L2]** the terms (`check_setup`; Lexit: `from` within 120
 of Liquid's tip).
