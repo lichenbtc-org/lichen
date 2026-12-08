@@ -271,3 +271,94 @@ fn the_default_returns_her_reserve_to_its_own_script() {
     let paid = core.pay_alice(&b_key, core.value()).unwrap();
     assert!(paid.iter().all(|o| o.script_pubkey != f.close), "a dispute pays her payout script, never the default's");
 }
+
+/// With no reserve of hers (`r_A` 0) the default pays the hub alone, and a
+/// total below dust is refused.
+#[test]
+fn the_default_without_a_user_reserve_pays_the_hub_alone() {
+    let mut f = fixture();
+    f.terms.reserve_alice = Amount::ZERO;
+    let core = f.core();
+    let outs = default_outputs(&core.ctx(), &f.terms, &f.close, core.value(), Amount::from_sat(2_000)).unwrap();
+    assert_eq!(outs, vec![TxOut { value: core.value() - Amount::from_sat(2_000), script_pubkey: f.pubs[1].payout_spk.clone() }]);
+    assert!(default_outputs(&core.ctx(), &f.terms, &f.close, Amount::from_sat(2_329), Amount::from_sat(2_000)).is_err());
+    assert!(default_outputs(&core.ctx(), &f.terms, &f.close, Amount::from_sat(2_000), Amount::from_sat(2_000)).is_err());
+}
+
+/// The hub signed and she has no reserve: no output of hers, the hub's
+/// reserve right after the bits, and `owned` finds it there; a reserve
+/// below dust is still refused.
+#[test]
+fn a_payout_the_hub_signed_without_a_user_reserve_has_no_output_of_hers() {
+    let mut f = fixture();
+    f.terms.reserve_alice = Amount::ZERO;
+    let (core, t) = (f.core(), f.terms);
+    let key = f.hub_b.public();
+    let floors = Amount::from_sat(7_000);
+    let outs = core.pay_reduced(&key, core.value() - floors).unwrap();
+    assert_eq!(outs.len(), t.bits as usize + 1);
+    assert!(outs.iter().all(|o| o.script_pubkey != f.pubs[0].payout_spk));
+    assert_eq!(outs[t.bits as usize].value, t.reserve_hub - floors);
+    let payout = Transaction { version: bitcoin::transaction::Version::TWO, lock_time: absolute::LockTime::ZERO, input: vec![], output: outs };
+    let its = core.owned(&payout, &key, Role::Hub, Word::new(B_REDUCED), Role::Hub).unwrap();
+    let last = its.last().unwrap();
+    assert_eq!((last.leaf.as_str(), last.op.vout, last.out.value), ("hub_reserve", t.bits, t.reserve_hub - floors));
+    assert!(core.owned(&payout, &key, Role::Hub, Word::new(B_REDUCED), Role::User).unwrap().iter().all(|o| o.leaf.starts_with("alice_bit_")));
+    // her reserve is none or not dust
+    f.terms.reserve_alice = Amount::from_sat(100);
+    assert!(f.core().pay_reduced(&key, f.core().value()).is_err());
+}
+
+/// The user signed and the reserves left, less the floors, are dust (none of
+/// hers): no reserve output, the value goes with the rest to the hub, and
+/// `owned` finds nothing of hers there.
+#[test]
+fn a_payout_the_user_signed_with_dust_reserves_has_no_reserve_output() {
+    let mut f = fixture();
+    f.terms.reserve_alice = Amount::ZERO;
+    let (core, t) = (f.core(), f.terms);
+    let b_key = WotsSecret::from_entropy(WotsParams::for_bytes(4), [6; 32]).public();
+    let floors = t.reserve_hub - Amount::from_sat(200);
+    let outs = core.pay_alice(&b_key, core.value() - floors).unwrap();
+    // no reserve output: with low_bits 0 the 200 sats are left to the fee
+    assert_eq!(outs.len(), t.bits as usize);
+    assert!(outs.iter().all(|o| o.script_pubkey != f.pubs[1].payout_spk));
+    // and with bits 0 and 1 unpaid, they go with those 3 units to the hub
+    f.terms.low_bits = 2;
+    let outs = f.core().pay_alice(&b_key, f.core().value() - floors).unwrap();
+    let bits = (t.bits - 2) as usize;
+    assert_eq!(outs.len(), bits + 1);
+    assert_eq!(outs[bits], TxOut { value: Amount::from_sat(3_200), script_pubkey: f.pubs[1].payout_spk.clone() });
+    let payout = Transaction { version: bitcoin::transaction::Version::TWO, lock_time: absolute::LockTime::ZERO, input: vec![], output: outs };
+    let core = f.core();
+    let hers = core.owned(&payout, &b_key, Role::User, Word::new(B_REDUCED), Role::User).unwrap();
+    assert!(hers.iter().all(|o| o.leaf != "alice_reserve"));
+    assert_eq!(hers.len(), 4, "her four set bits");
+    // with a reserve of hers (not dust) the output is always there
+    f.terms.low_bits = 0;
+    f.terms.reserve_alice = Amount::from_sat(330);
+    let outs = f.core().pay_alice(&b_key, f.core().value() - t.reserve_hub).unwrap();
+    assert_eq!(outs[t.bits as usize].value, Amount::from_sat(330));
+}
+
+/// A fold of nothing without a reserve pays the hub alone; one below dust
+/// for her is an error, never a gift to the hub.
+#[test]
+fn a_fold_without_a_user_reserve_pays_the_hub_alone_or_her_not_dust() {
+    let mut f = fixture();
+    f.terms.reserve_alice = Amount::ZERO;
+    let core = f.core();
+    let escalate = Leaf::new("escalate".to_string(), Builder::new().push_int(1).into_script(), Timelock::NONE);
+    let tree = core.tree(escalate).unwrap();
+    let funding = OutPoint { txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::all_zeros()), vout: 0 };
+    let fee = Amount::from_sat(500);
+    let fold = core.fold(&tree, funding, Amount::ZERO, fee).unwrap();
+    assert_eq!(fold.tx.output, vec![TxOut { value: core.value() - fee, script_pubkey: f.pubs[1].payout_spk.clone() }]);
+    for b in [1, 329] {
+        assert!(core.fold(&tree, funding, Amount::from_sat(b), fee).is_err(), "{b} sats");
+    }
+    let fold = core.fold(&tree, funding, Amount::from_sat(330), fee).unwrap();
+    assert_eq!(fold.tx.output[0], TxOut { value: Amount::from_sat(330), script_pubkey: f.pubs[0].payout_spk.clone() });
+    // nothing left for anyone
+    assert!(core.fold(&tree, funding, Amount::ZERO, core.value()).is_err());
+}

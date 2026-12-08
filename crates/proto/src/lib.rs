@@ -310,7 +310,7 @@ pub struct OpenRequest {
     /// The hub's fee for it, as its rate in [`Info`] makes it, kept out of
     /// her minted balance.
     pub fee: u64,
-    /// Alice's reserve `r_A`.
+    /// Alice's reserve `r_A`: none (0), or not dust ([`CLOSE_DUST`]).
     pub reserve: u64,
     /// Alice's keys for the dispute.
     #[serde(flatten)]
@@ -685,6 +685,7 @@ pub fn terms(cid: u32, req: &OpenRequest, t_close: u32, reserve_hub: u64) -> Res
     let most = Amount::MAX_MONEY.to_sat();
     ensure!(req.reserve <= most && reserve_hub <= most, "a reserve above 21 million bitcoin");
     ensure!(req.deposit <= most && req.liquidity <= most, "a deposit or liquidity above 21 million bitcoin");
+    ensure!(req.reserve == 0 || req.reserve >= CLOSE_DUST.to_sat(), "a reserve of {} sats is dust: none, or at least {}", req.reserve, CLOSE_DUST.to_sat());
     ensure!(req.fee < req.deposit, "a deposit of {} doesn't cover the fee of {}", req.deposit, req.fee);
     let scaled = scale(req.deposit - req.fee + req.liquidity)?;
     let v_max = scaled.v_max();
@@ -830,6 +831,11 @@ mod tests {
         // a reserve near u64::MAX overflowed the contract's value
         req.reserve = u64::MAX - 5;
         assert!(format!("{:#}", terms(1000, &req, 100, 20_000).unwrap_err()).contains("21 million"));
+        // a user reserve is none or not dust
+        for (reserve, ok) in [(0, true), (1, false), (329, false), (330, true)] {
+            req.reserve = reserve;
+            assert_eq!(terms(1000, &req, 100, 20_000).is_ok(), ok, "reserve {reserve}");
+        }
         for n in ["regtest", "mutinynet", "signet", "testnet4"] {
             assert_eq!(n.parse::<Net>().unwrap().to_string(), n);
         }
