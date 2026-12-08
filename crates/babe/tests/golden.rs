@@ -1,0 +1,165 @@
+//! The transactions a contract's graph is signed over, pinned: for fixed
+//! keys and terms, the txid of every transaction `Graph::presign` returns,
+//! the contract output's script, and the cooperative closes. A change that
+//! builds another transaction for terms an existing contract may hold
+//! breaks this test; one that adds a variant keeps it and pins its own.
+//!
+//! The front plays both payouts the contract crate builds: the user's
+//! claim (`Core::pay_alice`) and a value the hub signed
+//! (`Core::pay_reduced`), so the bit outputs' and the reserves' scripts are
+//! in the txids.
+//!
+//! On a mismatch the test prints the whole table as it now is.
+
+use lichen_babe::graph::{link_leaf, Front, FrontLink, Graph, Payout, Tail, Windows};
+use lichen_babe::reveal::{AdaptorKeys, LamportKey};
+use lichen_babe::setup::DIGITS;
+use lichen_btc::bitcoin::{Amount, OutPoint, TxOut, Txid};
+use lichen_btc::keys::Seed;
+use lichen_contract::{ContractParams, Core, PartyKeys, PartyPubKeys, Role, Terms};
+use lichen_wots::{WotsParams, WotsPublic, WotsSecret};
+
+const REDUCED: Payout = Payout::Other("reduced");
+
+/// Two links, the user's `request` and the hub's `respond`: `request`
+/// times out to her claim, `respond` to what the hub signed, and so does
+/// `success`.
+struct TwoLinks {
+    terms: Terms,
+    params: ContractParams,
+    pubs: [PartyPubKeys; 2],
+    b_key: WotsPublic,
+    hub_b: WotsPublic,
+}
+
+impl Front for TwoLinks {
+    fn core(&self) -> Core<'_> {
+        Core { terms: &self.terms, params: &self.params, pubs: &self.pubs }
+    }
+    fn links(&self) -> anyhow::Result<Vec<FrontLink>> {
+        let ctx = self.core().ctx();
+        Ok(vec![
+            FrontLink {
+                name: "request",
+                poster: Role::User,
+                leaf: link_leaf(&ctx, "request", true, |b| b),
+                shape: vec![vec![0; 20]; 4],
+                extra: vec![],
+                terminal: "request_timeout",
+                window: 3,
+                pays: Payout::User,
+            },
+            FrontLink {
+                name: "respond",
+                poster: Role::Hub,
+                leaf: link_leaf(&ctx, "respond", false, |b| b),
+                shape: vec![vec![0; 64]],
+                extra: vec![],
+                terminal: "respond_timeout",
+                window: 3,
+                pays: REDUCED,
+            },
+        ])
+    }
+    fn pay(&self, which: Payout, available: Amount) -> anyhow::Result<Vec<TxOut>> {
+        match which {
+            Payout::User => self.core().pay_alice(&self.b_key, available),
+            Payout::Hub => Ok(self.core().pay_hub(available)),
+            REDUCED => self.core().pay_reduced(&self.hub_b, available),
+            Payout::Other(other) => anyhow::bail!("no payout {other}"),
+        }
+    }
+    fn success(&self) -> Payout {
+        REDUCED
+    }
+}
+
+fn graph(terms: Terms) -> Graph {
+    let alice = PartyKeys::from_seed(Role::User, Seed::from_label("alice"));
+    let hub = PartyKeys::from_seed(Role::Hub, Seed::from_label("hub"));
+    let front = TwoLinks {
+        terms,
+        params: ContractParams::regtest(Amount::ZERO),
+        pubs: [alice.public(), hub.public()],
+        b_key: WotsSecret::from_entropy(WotsParams::for_bytes(4), [6; 32]).public(),
+        hub_b: WotsSecret::from_entropy(WotsParams::for_bytes(4), [5; 32]).public(),
+    };
+    let seed = Seed::from_label("hub/prover");
+    let tail = Tail { lamport: LamportKey::new(&seed, DIGITS).public(), adaptor: AdaptorKeys::new(&seed, DIGITS).public(), hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 } };
+    Graph::new(Box::new(front), tail).unwrap()
+}
+
+/// Bits from 0, no rest; and from bit 2 with a rest, the contract of any
+/// size.
+fn terms(rest: u32) -> Terms {
+    let low_bits = if rest == 0 { 0 } else { 2 };
+    Terms { id: 1, unit: Amount::from_sat(1_000), bits: 10, low_bits, deposit: 400, t_close: 100_000, reserve_alice: Amount::from_sat(20_000), reserve_hub: Amount::from_sat(100_000), rest }
+}
+
+/// Each pinned name and its value (a txid, or the contract's script).
+fn table(g: &Graph) -> Vec<(String, String)> {
+    let funding = OutPoint { txid: Txid::from_raw_hash(lichen_btc::bitcoin::hashes::Hash::all_zeros()), vout: 0 };
+    let tree = g.tree().unwrap();
+    let mut rows = vec![("contract".to_string(), tree.script_pubkey().to_hex_string())];
+    rows.extend(g.presign(funding).unwrap().into_iter().map(|p| (p.name, p.tx.compute_txid().to_string())));
+    for units in [0, 3] {
+        let fold = g.core().fold(&tree, funding, g.core().terms.unit * units, Amount::from_sat(500)).unwrap();
+        rows.push((format!("fold_{units}"), fold.tx.compute_txid().to_string()));
+    }
+    rows
+}
+
+fn check(g: &Graph, pinned: &[(&str, &str)]) {
+    let rows = table(g);
+    let got: Vec<(&str, &str)> = rows.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+    if got != pinned {
+        let lines: Vec<String> = got.iter().map(|(n, v)| format!("        (\"{n}\", \"{v}\"),")).collect();
+        panic!("the graph's transactions changed; now:\n{}", lines.join("\n"));
+    }
+}
+
+#[test]
+fn the_graph_of_a_contract_without_a_rest_is_unchanged() {
+    check(
+        &graph(terms(0)),
+        &[
+            ("contract", "5120317dc1f0df8b878245a1eccd0ec68d61d9d3d5b2862c94c1807b659f027696c2"),
+            ("default", "31d31d7e09fa7b4f1d54c26fcb1232445c99e67fb0ce9bbf0e6b75a74a45e91e"),
+            ("request", "402a77a0a23e9a20aa6bfa3519dd8624c4567049f63fcf45f71b5b2696241c85"),
+            ("request_timeout", "32b80cc82f58c0c451afd10fb839f8263ce06c8095875d868137fc96b1ed84cd"),
+            ("respond", "b72c01baef4bf9645b37938afe14eb9a62234c1a51b84d4db4ea6ff14c8d24a5"),
+            ("respond_timeout", "f31212a55f5ac5659a1593082373588e60a8157150e504e83d08cc063aa9b230"),
+            ("assert", "5217f1a1cd4a251d6f656efaac0aaeb2236ec85b4fb77a6d8b964896aeb491f9"),
+            ("success", "7630c216e97f9af43d04bd2aff2d3b149f27df8d4ab1cd69f29c34a90d813cba"),
+            ("challenge_assert", "a6ae27428ce6d66d7b15ac1ae79b44c1a3c341dc65a71881d1886664fdd13eab"),
+            ("failure", "e130764f01999eb321f5646fe6aa5af82e0058ac17ea189b8160573276cb0046"),
+            ("wrongly_challenged_0", "8199df252321a4bc1551967c8a8facdb215485ec4cfcb5ede327dc168e788898"),
+            ("wrongly_challenged_1", "8199df252321a4bc1551967c8a8facdb215485ec4cfcb5ede327dc168e788898"),
+            ("fold_0", "7b2875b1f1c8bab238ba34e23160978b16fa59f5fb09a6e9b67cb744ab0c3dd3"),
+            ("fold_3", "a4746459538ab0ac7cf83d025303a95384d3e9d65666249072872f4c510de601"),
+        ],
+    );
+}
+
+#[test]
+fn the_graph_of_a_contract_with_a_rest_is_unchanged() {
+    check(
+        &graph(terms(7)),
+        &[
+            ("contract", "5120317dc1f0df8b878245a1eccd0ec68d61d9d3d5b2862c94c1807b659f027696c2"),
+            ("default", "7a1e1cb6bb428b594c75397c12b1a777a22943fd8dac19ecb0343d74f7c3f4c0"),
+            ("request", "f3282293114ccfa169929c1eb982d27309ed45c9f59c4c9e0c12fcaf621486e9"),
+            ("request_timeout", "fd6ff7bedc1f644c44f7aff812a556eb26883e2bb9ec27b37cb7b3825249f603"),
+            ("respond", "eae9b01fd1b8ba34c93a65e9893419a7530242a625a2d8c5f30cb522ba0cb3b3"),
+            ("respond_timeout", "5c750195a683a656e8ee2db803818986a6fa1329fc1dacc65c8a0c63f101fb12"),
+            ("assert", "15b209bac547f5d71a33ba7ce4dccf78fb13c154401cb20a2aa1f5fdb735191f"),
+            ("success", "74b90c9a747089b8086669d189e5c030518c498b08cf1fe19983a95fe3688bd0"),
+            ("challenge_assert", "9fd872088b259ad58c52d31ae9798c1452fa8fbaf3dd4350b86931b6ba624bcd"),
+            ("failure", "edb83b050194ca6c186637ac9c1a5c721c87e6305360fbba061ed922326cc107"),
+            ("wrongly_challenged_0", "556e008726be657f6e86a36af10da313203e4e7be338b4fdb27bec088b41bea5"),
+            ("wrongly_challenged_1", "556e008726be657f6e86a36af10da313203e4e7be338b4fdb27bec088b41bea5"),
+            ("fold_0", "dbef0a1344018295b52f5b38ff8e4c24d2795fd967abf3ce7c9b3af874ab253b"),
+            ("fold_3", "3c01772045ebee31195435c43cdabd12cfd89f240ff3f8f8b9775bdd5a8892fb"),
+        ],
+    );
+}
