@@ -89,7 +89,7 @@ fn graph(terms: Terms) -> Graph {
         close: alice.public().payout_spk,
     };
     let seed = Seed::from_label("hub/prover");
-    let tail = Tail { lamport: LamportKey::new(&seed, DIGITS).public(), adaptor: AdaptorKeys::new(&seed, DIGITS).public(), hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 } };
+    let tail = Tail { lamport: LamportKey::new(&seed, DIGITS).public(), adaptor: AdaptorKeys::new(&seed, DIGITS).public(), hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 }, pair: false };
     Graph::new(Box::new(front), tail).unwrap()
 }
 
