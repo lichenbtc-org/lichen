@@ -129,7 +129,8 @@ impl HpKeys {
     }
     /// BABE's tail of the graph.
     pub fn tail(&self) -> lichen_babe::graph::Tail {
-        lichen_babe::graph::Tail { lamport: self.hub_lamport.clone(), adaptor: self.hub_adaptor.clone(), hmsg: self.hmsg.clone(), windows: self.hp_windows, pair: false }
+        let pi1 = lichen_babe::graph::Pi1::Lamport { key: self.hub_lamport.clone(), pair: false };
+        lichen_babe::graph::Tail { pi1, adaptor: self.hub_adaptor.clone(), hmsg: self.hmsg.clone(), windows: self.hp_windows }
     }
 }
 
@@ -231,7 +232,9 @@ impl Disputed {
     pub fn asserted(&self, assert: &bitcoin::Transaction) -> Result<crate::setup::Asserted> {
         let args = crate::setup::link_args(assert);
         let (signed, _) = Graph::read_assert(&args).context("assert's arguments")?;
-        let lamport = &self.graph.tail.lamport;
+        let lichen_babe::graph::Pi1::Lamport { key: lamport, .. } = &self.graph.tail.pi1 else {
+            anyhow::bail!("a graph asserting π1 under a Lamport key");
+        };
         let preimages: Vec<lichen_babe::reveal::Preimage> = signed.iter().map(|a| a[..].try_into().context("a preimage's length")).collect::<Result<_>>()?;
         let digits: Vec<u8> = preimages.iter().enumerate().map(|(d, p)| lamport.read(d, p).context("a preimage of no digit")).collect::<Result<_>>()?;
         let bits: Vec<bool> = digits.iter().flat_map(|v| [v & 1 == 1, v & 2 == 2]).collect();
