@@ -167,3 +167,39 @@ fn the_graph_of_a_contract_with_a_rest_is_unchanged() {
         ],
     );
 }
+
+/// With no reserve of hers, no output of the graph is below dust (the
+/// anchors are exactly 330), the default pays the hub alone, and so does a
+/// fold of nothing.
+#[test]
+fn a_contract_without_a_user_reserve_has_no_dust_output() {
+    for rest in [0, 7] {
+        let mut t = terms(rest);
+        t.reserve_alice = Amount::ZERO;
+        let g = graph(t);
+        let core = g.core();
+        let hub_spk = core.pubs[1].payout_spk.clone();
+        let funding = OutPoint { txid: Txid::from_raw_hash(lichen_btc::bitcoin::hashes::Hash::all_zeros()), vout: 0 };
+        let tree = g.tree().unwrap();
+        let presigned = g.presign(funding).unwrap();
+        for p in &presigned {
+            for o in &p.tx.output {
+                assert!(o.value >= core.params.dust, "{}: an output of {} (rest {rest})", p.name, o.value);
+            }
+        }
+        let default = presigned.iter().find(|p| p.name == "default").unwrap();
+        assert_eq!(default.tx.output.len(), 1, "rest {rest}");
+        assert_eq!(default.tx.output[0].script_pubkey, hub_spk);
+        for units in [0, 3] {
+            let fold = core.fold(&tree, funding, core.terms.unit * units, Amount::from_sat(500)).unwrap();
+            assert!(fold.tx.output.iter().all(|o| o.value >= core.params.dust), "fold_{units} (rest {rest})");
+            if units == 0 {
+                assert_eq!(fold.tx.output.len(), 1);
+                assert_eq!(fold.tx.output[0].script_pubkey, hub_spk);
+            } else {
+                assert_eq!(fold.tx.output.len(), 2);
+                assert_eq!(fold.tx.output[0].value, core.terms.unit * 3);
+            }
+        }
+    }
+}

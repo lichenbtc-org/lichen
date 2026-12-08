@@ -94,18 +94,24 @@ impl<'a> Core<'a> {
         TapTree::with_internal_key(self.musig()?.internal_key(), vec![default_leaf(&ctx, self.terms.t_close), escalate])
     }
     /// The cooperative close for a withdrawal of `b` sats, the contract
-    /// output (`tree`) at `funding`: Alice `b + r_A`, the hub the rest
-    /// less `fee`. Both sign it when it happens, on the key path.
+    /// output (`tree`) at `funding`: Alice `b + r_A` (no output of hers when
+    /// that is zero, an error when it is dust), the hub the rest less `fee`.
+    /// Both sign it when it happens, on the key path.
     pub fn fold(&self, tree: &TapTree, funding: OutPoint, b: Amount, fee: Amount) -> Result<Fold> {
         let t = self.terms;
         ensure!(b <= t.v_max(), "{b} is above the cap {}", t.v_max());
         let c_out = TxOut { value: self.value(), script_pubkey: tree.script_pubkey() };
         let alice = b + t.reserve_alice;
+        ensure!(alice == Amount::ZERO || alice >= self.params.dust, "{alice} for Alice is dust");
         let hub = (c_out.value - alice).checked_sub(fee).context("the fee")?;
-        let mut outs = vec![TxOut { value: alice, script_pubkey: self.pubs[0].payout_spk.clone() }];
+        let mut outs = vec![];
+        if alice > Amount::ZERO {
+            outs.push(TxOut { value: alice, script_pubkey: self.pubs[0].payout_spk.clone() });
+        }
         if hub >= self.params.dust {
             outs.push(TxOut { value: hub, script_pubkey: self.pubs[1].payout_spk.clone() });
         }
+        ensure!(!outs.is_empty(), "the fold pays nothing");
         // its fee comes from the hub's output: signed with plain ALL
         // (SIGHASH_DEFAULT), nothing is added to it
         let mut tx = build_spend(funding, &Timelock::NONE, outs);
@@ -116,7 +122,7 @@ impl<'a> Core<'a> {
     }
     /// The default, the contract output (`tree`) at `funding`: after
     /// `T_close` the hub takes `V_max` and its reserve, Alice her reserve at
-    /// `close_spk`.
+    /// `close_spk` (with none, the hub takes all).
     pub fn default_tx(&self, tree: &TapTree, funding: OutPoint) -> Result<Presign> {
         let c_out = TxOut { value: self.value(), script_pubkey: tree.script_pubkey() };
         let outs = default_outputs(&self.ctx(), self.terms, self.close_spk, c_out.value, Amount::ZERO)?;
@@ -153,7 +159,7 @@ impl<'a> Core<'a> {
     /// signed, not as [`lichen_payout::Payout::word`] would make it of what it counts): for
     /// each bit of the word with an output, the set ones Alice's and the
     /// clear ones the hub's;
-    /// and the signer's reserve output, if any. The signer's wait `delta`
+    /// and the signer's reserve output, if any (none when dust). The signer's wait `delta`
     /// (the other's window on a second signed value); the other's don't.
     /// In output order; an output not of its script (none paid) is
     /// skipped. Not the other party's outputs by `equiv_b`.
@@ -174,7 +180,8 @@ impl<'a> Core<'a> {
             let bits = paid.len() as u32;
             let (vout, name) = match signer {
                 Role::User => (bits, "alice_reserve"),
-                Role::Hub => (bits + 1, "hub_reserve"),
+                // after her reserve output, when she has one
+                Role::Hub => (bits + u32::from(t.reserve_alice > Amount::ZERO), "hub_reserve"),
             };
             outs.push((vout, reserve_tree_signed(&ctx, t, key, signer)?, name.into(), false));
         }

@@ -44,7 +44,8 @@ pub struct Terms {
     /// `T_close`: after it, with no claim, everything goes to the hub.
     pub t_close: u32,
     /// The contract reserves `r_A`, `r_H`: returned in every honest
-    /// outcome, forfeited to the other side by losing a dispute.
+    /// outcome, forfeited to the other side by losing a dispute. `r_A` is 0
+    /// (she has no output of it) or not dust.
     pub reserve_alice: Amount,
     pub reserve_hub: Amount,
     /// `R`, in units: the payout's one output beyond its binary ones, so
@@ -241,9 +242,12 @@ pub fn payout_less<H: Chain>(ctx: &ContractCtx, t: &Terms, b_key: &WotsPublicOf<
 /// for bit `K`, Alice's iff bit `i` is set, then:
 /// - Alice signed (her claim stood, [`payout_less`]): both reserves less
 ///   the floors, hers after `delta` (the hub, the loser, forfeits its
-///   own; it still gets `V_max - b`);
+///   own; it still gets `V_max - b`); no reserve output when that is dust
+///   (a zero `r_A` and the hub's reserve spent on floors, say): its value
+///   goes with the rest;
 /// - the hub signed (what it proved she is owed): `r_A` to Alice's payout
-///   address (she risked nothing), then the hub's reserve less the floors
+///   address (she risked nothing; none at a zero `r_A`, a dust one is
+///   refused), then the hub's reserve less the floors
 ///   in its reserve output, after `delta`. Below dust, that remainder goes
 ///   with the rest to the hub's payout address, outside `equiv_b`: a hub
 ///   that signs a second value then loses its bits but not that dust.
@@ -263,10 +267,16 @@ pub fn payout_less_signed<H: Chain>(ctx: &ContractCtx, t: &Terms, b_key: &WotsPu
     let mut outs: Vec<TxOut> = payout.paid_bits().map(|i| Ok(TxOut { value: t.unit * payout.bit_units(i), script_pubkey: bit_tree_signed(ctx, i, b_key, signer)?.script_pubkey() })).collect::<Result<_>>()?;
     let reserve = |value| -> Result<TxOut> { Ok(TxOut { value, script_pubkey: reserve_tree_signed(ctx, t, b_key, signer)?.script_pubkey() }) };
     match signer {
-        Role::User => outs.push(reserve(reserves)?),
+        Role::User => {
+            if reserves >= ctx.params.dust {
+                outs.push(reserve(reserves)?);
+            }
+        }
         Role::Hub => {
-            ensure!(t.reserve_alice >= ctx.params.dust, "Alice's reserve {} is dust", t.reserve_alice);
-            outs.push(TxOut { value: t.reserve_alice, script_pubkey: ctx.key(Role::User).payout_spk.clone() });
+            if t.reserve_alice > Amount::ZERO {
+                ensure!(t.reserve_alice >= ctx.params.dust, "Alice's reserve {} is dust", t.reserve_alice);
+                outs.push(TxOut { value: t.reserve_alice, script_pubkey: ctx.key(Role::User).payout_spk.clone() });
+            }
             let hub = reserves - t.reserve_alice;
             if hub >= ctx.params.dust {
                 outs.push(reserve(hub)?);
@@ -283,9 +293,13 @@ pub fn payout_less_signed<H: Chain>(ctx: &ContractCtx, t: &Terms, b_key: &WotsPu
 
 /// The outputs of the transaction that ends the contract by default after
 /// `T_close`: Alice's reserve back to `close_spk`, the rest (less `fee`) to
-/// the hub's payout script.
+/// the hub's payout script. With no reserve of hers, all of it to the hub.
 pub fn default_outputs(ctx: &ContractCtx, t: &Terms, close_spk: &ScriptBuf, available: Amount, fee: Amount) -> Result<Vec<TxOut>> {
     let total = available.checked_sub(fee).ok_or_else(|| anyhow::anyhow!("the fee exceeds the output"))?;
+    if t.reserve_alice == Amount::ZERO {
+        ensure!(total >= ctx.params.dust, "{total} is dust");
+        return Ok(vec![TxOut { value: total, script_pubkey: ctx.key(Role::Hub).payout_spk.clone() }]);
+    }
     ensure!(total > t.reserve_alice, "{total} cannot return the reserve");
     Ok(vec![
         TxOut { value: t.reserve_alice, script_pubkey: close_spk.clone() },
