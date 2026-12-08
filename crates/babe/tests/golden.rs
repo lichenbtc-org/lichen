@@ -14,7 +14,7 @@
 use lichen_babe::graph::{link_leaf, Front, FrontLink, Graph, Payout, Tail, Windows};
 use lichen_babe::reveal::{AdaptorKeys, LamportKey};
 use lichen_babe::setup::DIGITS;
-use lichen_btc::bitcoin::{Amount, OutPoint, TxOut, Txid};
+use lichen_btc::bitcoin::{Amount, OutPoint, ScriptBuf, TxOut, Txid};
 use lichen_btc::keys::Seed;
 use lichen_contract::{ContractParams, Core, PartyKeys, PartyPubKeys, Role, Terms};
 use lichen_wots::{WotsParams, WotsPublic, WotsSecret};
@@ -30,11 +30,14 @@ struct TwoLinks {
     pubs: [PartyPubKeys; 2],
     b_key: WotsPublic,
     hub_b: WotsPublic,
+    /// Where the default returns her reserve: her payout script, as before
+    /// `Core::close_spk` existed, so the transactions are the same.
+    close: ScriptBuf,
 }
 
 impl Front for TwoLinks {
     fn core(&self) -> Core<'_> {
-        Core { terms: &self.terms, params: &self.params, pubs: &self.pubs }
+        Core { terms: &self.terms, params: &self.params, pubs: &self.pubs, close_spk: &self.close }
     }
     fn links(&self) -> anyhow::Result<Vec<FrontLink>> {
         let ctx = self.core().ctx();
@@ -83,6 +86,7 @@ fn graph(terms: Terms) -> Graph {
         pubs: [alice.public(), hub.public()],
         b_key: WotsSecret::from_entropy(WotsParams::for_bytes(4), [6; 32]).public(),
         hub_b: WotsSecret::from_entropy(WotsParams::for_bytes(4), [5; 32]).public(),
+        close: alice.public().payout_spk,
     };
     let seed = Seed::from_label("hub/prover");
     let tail = Tail { lamport: LamportKey::new(&seed, DIGITS).public(), adaptor: AdaptorKeys::new(&seed, DIGITS).public(), hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 } };
