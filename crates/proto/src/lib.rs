@@ -699,6 +699,7 @@ pub fn terms(cid: u32, req: &OpenRequest, t_close: u32, reserve_hub: u64) -> Res
         t_close,
         reserve_alice: Amount::from_sat(req.reserve),
         reserve_hub: Amount::from_sat(reserve_hub),
+        no_equiv: false,
     })
 }
 

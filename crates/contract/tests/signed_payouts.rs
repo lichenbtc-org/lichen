@@ -6,6 +6,11 @@
 //! same with a rest output, the contract of any size. And, without a node:
 //! the Alice-signed builders unchanged under their old names, and the
 //! hub's reserve below dust folding into the rest.
+//!
+//! And the layout without `equiv_b` (`Terms::no_equiv`), signed by either
+//! party: two leaves a bit output, the signer's reserve paid to its
+//! payout address, every owned output swept by its leaf on regtest; and
+//! what a bit output's sweep weighs in each layout.
 
 use bitcoin::script::Builder;
 use bitcoin::{absolute, Amount, OutPoint, ScriptBuf, Transaction, TxOut};
@@ -45,6 +50,7 @@ fn fixture() -> Fixture {
         reserve_alice: Amount::from_sat(20_000),
         reserve_hub: Amount::from_sat(100_000),
         rest: 0,
+        no_equiv: false,
     };
     let pubs = [alice.public(), hub.public()];
     Fixture { alice, hub, terms, params: ContractParams::regtest(Amount::ZERO), pubs, hub_b: WotsSecret::from_entropy(WotsParams::for_bytes(4), [5; 32]) }
@@ -247,4 +253,139 @@ fn alice_signed_builders_are_unchanged() {
     assert_eq!(bit_leaf(&ctx, 0, &b_key, false).timelock, Timelock::NONE);
     assert_eq!(bit_leaf_signed(&ctx, 0, &b_key, Role::Hub, true).timelock, Timelock::NONE);
     assert_eq!(bit_leaf_signed(&ctx, 0, &b_key, Role::Hub, false).timelock, Timelock::csv(f.params.delta));
+}
+
+/// The signer's one-time key and the word it signs, in a payout without
+/// `equiv_b`: whoever signs, bits 2, 3, 5 and 8 are Alice's.
+fn no_equiv_payout(f: &Fixture, signer: Role, floors: Amount) -> Vec<TxOut> {
+    let (core, key) = (f.core(), f.hub_b.public());
+    let available = core.value() - floors;
+    match signer {
+        Role::User => core.pay_alice(&key, available).unwrap(),
+        Role::Hub => core.pay_reduced(&key, available).unwrap(),
+    }
+}
+
+fn keypair(f: &Fixture, role: Role) -> &Keypair {
+    match role {
+        Role::User => &f.alice.payment,
+        Role::Hub => &f.hub.payment,
+    }
+}
+
+/// A payout without `equiv_b`, signed by `signer`, confirmed: the other
+/// party sweeps its bits at once and the signer its own only after
+/// `delta`; the signer's reserve was paid to its payout address, nothing
+/// of it to sweep; no output has `equiv_b`.
+fn a_payout_without_equiv_on_regtest(signer: Role) {
+    let rt = Regtest::start_standard().unwrap();
+    let mut f = fixture();
+    f.terms.no_equiv = true;
+    let (core, ctx, t) = (f.core(), f.core().ctx(), f.terms);
+    let key = f.hub_b.public();
+    let floors = Amount::from_sat(7_000);
+    let outs = no_equiv_payout(&f, signer, floors);
+    let bits = t.bits as usize;
+    match signer {
+        // both reserves less the floors, to Alice
+        Role::User => {
+            assert_eq!(outs.len(), bits + 1);
+            assert_eq!(outs[bits], TxOut { value: t.reserves() - floors, script_pubkey: f.pubs[0].payout_spk.clone() });
+        }
+        // her reserve to her, the hub's less the floors to it
+        Role::Hub => {
+            assert_eq!(outs.len(), bits + 2);
+            assert_eq!(outs[bits], TxOut { value: t.reserve_alice, script_pubkey: f.pubs[0].payout_spk.clone() });
+            assert_eq!(outs[bits + 1], TxOut { value: t.reserve_hub - floors, script_pubkey: f.pubs[1].payout_spk.clone() });
+        }
+    }
+    for i in 0..t.bits {
+        let tree = payout_bit_tree(&ctx, &t, i, &key, signer).unwrap();
+        assert_eq!(outs[i as usize].script_pubkey, tree.script_pubkey());
+        assert_eq!(tree.leaves().len(), 2);
+        assert!(tree.leaf(&format!("equiv_b_{i}")).is_err());
+    }
+    let signed = wire(&f.sign(B_REDUCED));
+    let other = signer.other();
+
+    let payout = pay(&rt, outs);
+    let word = Word::new(B_REDUCED);
+    let theirs = core.owned(&payout, &key, signer, word, other).unwrap();
+    let ours = core.owned(&payout, &key, signer, word, signer).unwrap();
+    let (alice_bits, hub_bits) = (["alice_bit_2", "alice_bit_3", "alice_bit_5", "alice_bit_8"], ["hub_bit_0", "hub_bit_1", "hub_bit_4", "hub_bit_6", "hub_bit_7", "hub_bit_9"]);
+    let (theirs_names, ours_names): (&[&str], &[&str]) = if signer == Role::Hub { (&alice_bits, &hub_bits) } else { (&hub_bits, &alice_bits) };
+    assert_eq!(theirs.iter().map(|o| o.leaf.as_str()).collect::<Vec<_>>(), theirs_names);
+    assert_eq!(ours.iter().map(|o| o.leaf.as_str()).collect::<Vec<_>>(), ours_names, "the signer's bits only, no reserve");
+    for o in theirs.iter().chain(&ours) {
+        assert_eq!(o.tree.control_block(&o.leaf).unwrap().size(), 65);
+    }
+    rt.send_and_confirm(&sweep(&theirs, keypair(&f, other), &signed)).unwrap();
+    let swept = sweep(&ours, keypair(&f, signer), &signed);
+    rt.mine(u64::from(f.params.delta) - 3).unwrap();
+    assert!(rt.test_accept(&swept).is_err(), "the signer's bits before delta");
+    rt.mine(1).unwrap();
+    rt.send_and_confirm(&swept).unwrap();
+}
+
+#[test]
+fn a_payout_the_hub_signed_without_equiv_on_regtest() {
+    a_payout_without_equiv_on_regtest(Role::Hub);
+}
+
+#[test]
+fn a_payout_alice_signed_without_equiv_on_regtest() {
+    a_payout_without_equiv_on_regtest(Role::User);
+}
+
+/// With a rest output, no `equiv_b` either, and the hub's reserve after it
+/// at `K + 1`, to its payout address.
+#[test]
+fn a_payout_with_a_rest_without_equiv_has_no_reserve_to_sweep() {
+    let mut f = fixture();
+    f.terms.rest = 477;
+    f.terms.no_equiv = true;
+    let (core, t) = (f.core(), f.terms);
+    let key = f.hub_b.public();
+    let outs = core.pay_reduced(&key, core.value()).unwrap();
+    assert_eq!(outs.len(), t.bits as usize + 3);
+    assert_eq!(outs[t.bits as usize + 2], TxOut { value: t.reserve_hub, script_pubkey: f.pubs[1].payout_spk.clone() });
+    let word = t.payout().word(1_200).unwrap();
+    let payout = build_spend(OutPoint::null(), &Timelock::NONE, outs);
+    let its = core.owned(&payout, &key, Role::Hub, word, Role::Hub).unwrap();
+    assert_eq!(its.iter().map(|o| o.leaf.as_str()).collect::<Vec<_>>(), ["hub_bit_2", "hub_bit_3", "hub_bit_5", "hub_bit_8"]);
+    let hers = core.owned(&payout, &key, Role::Hub, word, Role::User).unwrap();
+    assert_eq!(hers.last().unwrap().leaf, "alice_bit_10");
+    assert_eq!(hers.last().unwrap().op.vout, t.bits);
+}
+
+/// A bit output's control block and its sweep, in both layouts: the two
+/// leaves of a tree without `equiv_b` are at depth 1 (65 bytes); of three
+/// leaves one is at depth 1 and two at depth 2 (97), which of them by the
+/// leaves' hashes. The leaves' scripts are the same in both, so a sweep
+/// differs by the control block alone, 32 bytes, 8 vB.
+#[test]
+fn a_bit_output_without_equiv_is_cheaper_to_sweep() {
+    let mut f = fixture();
+    let key = f.hub_b.public();
+    let signed = wire(&f.sign(B_REDUCED));
+    // (control block, vsize) of the sweep of each of Alice's bits worth
+    // more than the fee, by layout
+    let mut by_layout = vec![];
+    for no_equiv in [false, true] {
+        f.terms.no_equiv = no_equiv;
+        let core = f.core();
+        let outs = core.pay_reduced(&key, core.value()).unwrap();
+        let payout = build_spend(OutPoint::null(), &Timelock::NONE, outs);
+        let hers = core.owned(&payout, &key, Role::Hub, Word::new(B_REDUCED), Role::User).unwrap();
+        let sizes: Vec<(usize, usize)> = hers[1..].iter().map(|o| (o.tree.control_block(&o.leaf).unwrap().size(), sweep(std::slice::from_ref(o), &f.alice.payment, &signed).vsize())).collect();
+        println!("no_equiv {no_equiv}: (control block bytes, sweep vB) of alice_bit_3, 5, 8: {sizes:?}");
+        by_layout.push(sizes);
+    }
+    let (with, without) = (&by_layout[0], &by_layout[1]);
+    assert!(without.iter().all(|(control, _)| *control == 65));
+    assert!(with.iter().all(|(control, _)| [65, 97].contains(control)));
+    assert!(with.iter().any(|(control, _)| *control == 97), "some bit leaf of the default layout is at depth 2");
+    for ((c, v), (_, base)) in with.iter().zip(without) {
+        assert_eq!(*v, base + (c - 65) / 4);
+    }
 }
