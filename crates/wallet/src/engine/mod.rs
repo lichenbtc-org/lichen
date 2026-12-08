@@ -375,7 +375,8 @@ impl ContractSecrets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lichen_babe::reveal::{complete, extract, reveal_args, AdaptorKeys, LamportKey};
+    use lichen_babe::reveal::{complete, extract, extract_wots, read_wots, reveal_args, AdaptorKeys, LamportKey, WotsKey};
+    use lichen_proto::setup::{Asserted, Signed};
     use lichen_babe::setup::DIGITS;
 
     /// Her challenge reveals the secrets of the dealing the hub's
@@ -402,7 +403,13 @@ mod tests {
             let keys = adaptor.public();
             assert!(sigs.iter().zip(&digits).enumerate().all(|(j, (sig, v))| lichen_btc::secp256k1::SECP256K1.verify_schnorr(sig, &msg, &keys[j][*v as usize]).is_ok()));
             let args = reveal_args(&lamport.sign(&digits), &sigs);
-            assert_eq!(extract(&lamport.public(), &presigs, &args).unwrap(), (digits.clone(), secrets));
+            assert_eq!(extract(&lamport.public(), &presigs, &args).unwrap(), (digits.clone(), secrets.clone()));
+            // the same under a Winternitz key, her challenge copying the signature as she read it
+            let (wots, bits) = (WotsKey::new(&hub), vec![]);
+            let sig = read_wots(&wots.public(), &wots.sign(&digits)).unwrap();
+            let wire = Asserted { digits: digits.clone(), bits, signed: Signed::Wots(sig) }.challenge_wire(&sigs);
+            let args: Vec<Vec<u8>> = wire.into_iter().rev().collect();
+            assert_eq!(extract_wots(&wots.public(), &presigs, &args).unwrap(), (digits.clone(), secrets));
         }
     }
 }
