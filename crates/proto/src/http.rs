@@ -2,7 +2,10 @@
 //! server end has gone waits for ever: on 2026-11-03 a GUI's refresh hung
 //! in `GET /state` holding its wallet, and a payment queued behind it did
 //! nothing. A read timeout is per read, so a long response that keeps
-//! arriving (a BABE instance) is never cut off.
+//! arriving (a BABE instance) is never cut off. It bounds a server's
+//! silence, not a call: a call whose server gains if it takes long (the
+//! hub's π2 and π3 in a dispute, against Δ2) sets its own deadline
+//! (ureq's `Request::timeout`) and caps what it reads.
 //!
 //! Neither agent keeps a connection for reuse: ureq 2 sets the read
 //! timeout on a connection it opens and clears it on one it returns to
