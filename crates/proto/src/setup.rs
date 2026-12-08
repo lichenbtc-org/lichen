@@ -94,15 +94,48 @@ pub fn link_args(tx: &bitcoin::Transaction) -> Vec<Vec<u8>> {
     lichen_btc::witness::witness_args_consumption_order(&tx.input[0].witness).into_iter().skip(2).collect()
 }
 
+/// π1's signature as `assert` posted it: what her challenge copies.
+pub enum Signed {
+    /// A preimage a digit.
+    Lamport(Vec<lichen_babe::reveal::Preimage>),
+    /// A Winternitz signature, as the script read it (canonical).
+    Wots(lichen_wots::WotsSig),
+}
+
 /// What `assert` put on chain: π1, signed. π2 and π3 the hub hands over
 /// off chain ([`crate::ProofParts`]).
 pub struct Asserted {
     pub digits: Vec<u8>,
     pub bits: Vec<bool>,
-    pub preimages: Vec<lichen_babe::reveal::Preimage>,
+    pub signed: Signed,
 }
 
 impl Asserted {
+    /// π1 from `assert`'s arguments (below both signatures, [`link_args`]),
+    /// as its leaf under `pi1` reads them.
+    pub fn read(pi1: &lichen_babe::graph::Pi1, args: &[Vec<u8>]) -> Result<Asserted> {
+        use lichen_babe::graph::{Graph, Pi1};
+        let digits = pi1.read(args).context("π1 signed under the hub's key")?;
+        let signed = match pi1 {
+            Pi1::Lamport { .. } => {
+                let (signed, _) = Graph::read_assert(args).context("assert's arguments")?;
+                Signed::Lamport(signed.iter().map(|a| a[..].try_into().context("a preimage's length")).collect::<Result<_>>()?)
+            }
+            Pi1::Wots(pk) => Signed::Wots(lichen_babe::reveal::read_wots(pk, args).context("a Winternitz signature")?),
+        };
+        let bits = digits.iter().flat_map(|v| [v & 1 == 1, v & 2 == 2]).collect();
+        Ok(Asserted { digits, bits, signed })
+    }
+
+    /// `challenge_assert`'s witness: π1's signature copied, then her
+    /// completions `sigs` of the hub's pre-signatures.
+    pub fn challenge_wire(&self, sigs: &[bitcoin::secp256k1::schnorr::Signature]) -> Vec<Vec<u8>> {
+        lichen_babe::graph::Graph::challenge_wire(match &self.signed {
+            Signed::Lamport(preimages) => lichen_babe::reveal::reveal_args(preimages, sigs),
+            Signed::Wots(sig) => lichen_babe::reveal::reveal_args_wots(sig, sigs),
+        })
+    }
+
     /// The whole proof, π1 the chain's and π2 and π3 `pi2` and `pi3` (as
     /// the hub hands them over), if they are points.
     pub fn proof(&self, pi2: &[u8], pi3: &[u8]) -> Option<ark_groth16::Proof<ark_bn254::Bn254>> {
@@ -119,13 +152,13 @@ impl Asserted {
 
 #[cfg(test)]
 mod tests {
-    use super::Asserted;
+    use super::{Asserted, Signed};
     use lichen_babe::statement::{mock_prove, pi23_to_bytes};
 
     fn asserted(proof: &ark_groth16::Proof<ark_bn254::Bn254>) -> Asserted {
         let bits = lichen_babe::gadget::input(&proof.a);
         let digits = lichen_babe::setup::digits(&bits);
-        Asserted { digits, bits, preimages: vec![] }
+        Asserted { digits, bits, signed: Signed::Lamport(vec![]) }
     }
 
     #[test]

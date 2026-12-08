@@ -3,13 +3,14 @@
 //! instances and checks the others, opened. The statement's terms and the
 //! parties' keys for the dispute's front are the L2's ([`HubL2`]).
 //!
-//! Its keys as the prover (a Lamport key for π1, adaptor keys) derive from
+//! Its keys as the prover (a Winternitz or a Lamport key for π1, adaptor keys) derive from
 //! its seed. Of the setup it keeps `hp/<cid>.json` (the setup, her
 //! commitment, the instances kept and their hashlocks, the opened ones'
 //! shares) and the kept instances, `hp/<cid>/instance-<i>.bin`.
 
 use anyhow::{ensure, Context, Result};
-use lichen_babe::reveal::{AdaptorKeys, LamportKey};
+use lichen_babe::graph::{Graph, Pi1};
+use lichen_babe::reveal::{AdaptorKeys, LamportKey, LamportPub, WotsKey};
 use lichen_babe::opening::{check, choose};
 use lichen_babe::setup::{Hash, Instance, DIGITS, VALUES};
 use lichen_btc::keys::Seed;
@@ -29,6 +30,29 @@ pub(crate) fn contract_seed(seed: &str, cid: u32) -> Seed {
 /// The hub's Lamport key for π1 in contract `cid`.
 pub(crate) fn hub_lamport(seed: &str, cid: u32) -> LamportKey {
     LamportKey::new(&contract_seed(seed, cid), DIGITS)
+}
+
+/// The hub's Winternitz key for π1 in contract `cid`.
+pub(crate) fn hub_wots(seed: &str, cid: u32) -> WotsKey {
+    WotsKey::new(&contract_seed(seed, cid))
+}
+
+/// The public key a setup gives for π1: a Winternitz one (the Lamport one
+/// empty) if the user took it, else a Lamport one.
+pub(crate) fn pi1_keys(seed: &str, cid: u32, wots: bool) -> (LamportPub, Option<lichen_wots::WotsPublic>) {
+    match wots {
+        true => (LamportPub(vec![]), Some(hub_wots(seed, cid).public())),
+        false => (hub_lamport(seed, cid).public(), None),
+    }
+}
+
+/// `assert`'s witness: π1's `digits` signed under the contract's key, the
+/// variant its graph has (`pi1`).
+pub(crate) fn assert_wire(seed: &str, cid: u32, pi1: &Pi1, digits: &[u8]) -> Vec<Vec<u8>> {
+    match pi1 {
+        Pi1::Lamport { .. } => Graph::assert_wire(&hub_lamport(seed, cid).sign(digits)),
+        Pi1::Wots(_) => Graph::assert_wire_wots(&hub_wots(seed, cid).sign(digits)),
+    }
 }
 
 /// The hub's adaptor keys in contract `cid`.
@@ -81,7 +105,8 @@ impl<L: HubL2> Inner<L> {
         self.check_deposit(cid, &req.deposit)?;
         let l2 = self.l2.setup_terms(self, &req)?;
         let (n, m) = cut_and_choose(self.cfg.network);
-        let setup = HpSetup { cid, n, m, unit: req.unit, deposit: req.deposit, lamport: hub_lamport(&self.cfg.seed, cid).public(), adaptor: hub_adaptor(&self.cfg.seed, cid).public(), l2 };
+        let (lamport, wots) = pi1_keys(&self.cfg.seed, cid, req.wots);
+        let setup = HpSetup { cid, n, m, unit: req.unit, deposit: req.deposit, lamport, wots, adaptor: hub_adaptor(&self.cfg.seed, cid).public(), l2 };
         self.hp_save(cid, &Prepared { setup: setup.clone(), commit: None, kept: vec![], uploaded: Default::default(), opened: vec![] })?;
         Ok(setup)
     }
@@ -147,6 +172,7 @@ impl<L: HubL2> Inner<L> {
         let windows = lichen_proto::hp::windows(self.cfg.network);
         let keys = HpKeys {
             hub_lamport: s.lamport,
+            hub_wots: s.wots,
             hub_adaptor: s.adaptor,
             n: s.n,
             kept: p.kept.clone(),
