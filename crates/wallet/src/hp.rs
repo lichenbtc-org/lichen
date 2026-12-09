@@ -42,7 +42,7 @@ impl<L: WalletL2> Wallet<L> {
     pub(crate) fn hp_opening(&self, hub: &str, chain: &lichen_chain::Chain, statement: &Statement, cid: u32, deposit: bitcoin::OutPoint, quote: &Quote, owner: &Hash, s: &ContractSecrets, sent: &[SentOpening], net: Net) -> Result<HpOpening> {
         let unit = quote.unit;
         let asked = L::setup_terms(self, cid, quote, owner)?;
-        let setup: HpSetup = hub_call(&format!("{hub}/hp/setup"), Some(serde_json::to_string(&HpSetupRequest { cid, deposit, unit, l2: asked.clone() })?), false)?;
+        let setup: HpSetup = hub_call(&format!("{hub}/hp/setup"), Some(serde_json::to_string(&HpSetupRequest { cid, deposit, unit, l2: asked.clone(), wots: true })?), false)?;
         ensure!(setup.cid == cid && setup.unit == unit && setup.deposit == deposit, "the setup is for another contract, unit or deposit");
         L::check_setup(self, chain, &setup, &asked)?;
         check_setup(&setup)?;
@@ -102,6 +102,7 @@ impl<L: WalletL2> Wallet<L> {
     pub(crate) fn hp_keys(&self, o: &HpOpening, offer: &HpOffer, quote: &Quote) -> Result<HpKeys> {
         Ok(HpKeys {
             hub_lamport: o.setup.lamport.clone(),
+            hub_wots: o.setup.wots.clone(),
             hub_adaptor: o.setup.adaptor.clone(),
             n: o.setup.n,
             kept: o.kept.clone(),

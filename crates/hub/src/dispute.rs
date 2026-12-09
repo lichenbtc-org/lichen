@@ -13,7 +13,6 @@
 use anyhow::{ensure, Context, Result};
 use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxOut, Txid};
 use lichen_babe::graph::Graph;
-use lichen_babe::reveal::extract;
 use lichen_babe::opening::answer;
 use lichen_babe::setup::digits;
 use lichen_btc::adaptor::AdaptorSig;
@@ -27,7 +26,7 @@ use lichen_proto::setup::{link_args, Opened};
 use lichen_proto::{anchor_vout, sign_anchor, Built, Record};
 
 use crate::l2::{Bits, Ctx, FrontStep, ProverInput};
-use crate::setup::hub_lamport;
+use crate::setup::assert_wire;
 use crate::{contract_keys, Config, HubL2, Inner};
 
 /// A dispute's state at the hub.
@@ -254,7 +253,7 @@ impl<L: HubL2> Inner<L> {
             }
         };
         let bits = lichen_babe::gadget::input(&proof.a);
-        let wire = Graph::assert_wire(&hub_lamport(&self.cfg.seed, cid).sign(&digits(&bits)));
+        let wire = assert_wire(&self.cfg.seed, cid, &d.graph.tail.pi1, &digits(&bits));
         let tx = d.finish("assert", wire)?;
         self.post(cid, &tx)?;
         self.note(format!("contract {cid}: asserted ({} vB)", tx.vsize()));
@@ -357,7 +356,7 @@ impl<L: HubL2> Inner<L> {
         let proof = asserted.answered_on(own).context("no proof of the assertion's π1")?;
         let tx = self.chain.get_tx(&d.txid("challenge_assert")).context("the challenge")?;
         let presigs: Vec<[AdaptorSig; lichen_babe::setup::VALUES]> = keys.hub_presigs.iter().map(|s| s.each_ref().map(AdaptorSig::from)).collect();
-        let (posted, revealed) = extract(&keys.hub_lamport, &presigs, &link_args(&tx)).context("the challenge's secrets")?;
+        let (posted, revealed) = keys.extract(&presigs, &link_args(&tx)).context("the challenge's secrets")?;
         ensure!(posted == asserted.digits, "the challenge reveals other digits than asserted");
         let opened: Vec<_> = self.hp_prepared(cid)?.opened.iter().map(Opened::read).collect::<Result<_>>()?;
         let dir = self.hp_dir(cid);

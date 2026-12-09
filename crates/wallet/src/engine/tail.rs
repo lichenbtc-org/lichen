@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use bitcoin::OutPoint;
 use lichen_babe::graph::Graph;
-use lichen_babe::reveal::{complete, reveal_args};
+use lichen_babe::reveal::complete;
 use lichen_btc::adaptor::AdaptorSig;
 use lichen_chain::{Chain, Stall};
 use lichen_proto::hp::Disputed;
@@ -75,7 +75,7 @@ impl Engine<'_> {
         let msg = Graph::link_sighash(std::slice::from_ref(&d.set["challenge_assert"]), "challenge_assert")?;
         let revealed = revealed(self.signer.contract(), keys.n, keys.kept.len() as u32, &kind, journal, (&keys.hub_adaptor, &msg, &presigs), &asserted.digits);
         let sigs = complete(&presigs, &asserted.digits, &revealed);
-        let wire = Graph::challenge_wire(reveal_args(&asserted.preimages, &sigs));
+        let wire = asserted.challenge_wire(&sigs);
         let tx = d.finish("challenge_assert", wire)?;
         let vsize = tx.vsize();
         let challenged = self.post_link(chain, "challenge_assert", tx)?;

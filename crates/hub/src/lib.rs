@@ -18,6 +18,8 @@
 //! the default of any contract still open, and drives the disputes.
 
 mod dispute;
+#[cfg(test)]
+mod pi1_flow;
 pub mod l2;
 mod setup;
 
