@@ -1,5 +1,7 @@
 import BabeCofactor.Masks
 import BabeCofactor.Gate
+import BabeCofactor.CoeffsVectors
+import BabeCofactor.Axioms
 
 /-!
 # The cofactor lemmas of the BABE garbled circuit on BLS12-381
