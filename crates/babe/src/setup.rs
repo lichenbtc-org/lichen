@@ -259,7 +259,7 @@ pub fn choose<R: Rng>(n: usize, m: usize, rng: &mut R) -> Vec<usize> {
 }
 
 /// `f` on `0..n`, across the machine's cores (instances are built and
-/// rebuilt this way: each takes about a second).
+/// rebuilt this way: each takes several seconds).
 pub fn par<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
     let per = n.div_ceil(cores).max(1);

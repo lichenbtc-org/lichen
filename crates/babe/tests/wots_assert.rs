@@ -7,7 +7,7 @@
 //! the script does.
 
 use lichen_babe::graph::{link_args, link_leaf, Front, FrontLink, Graph, Payout, Pi1, Tail, Windows};
-use lichen_babe::reveal::{check_presigs, complete, extract, extract_wots, points, read_wots, reveal_args, reveal_args_wots, wots_digits, AdaptorKeys, LamportKey, WotsKey};
+use lichen_babe::reveal::{check_presigs, complete, extract, extract_wots, points, read_wots, reveal_args, reveal_args_wots, wots_digits, AdaptorKeys, LamportKey, WotsKey, wots_params};
 use lichen_babe::setup::{Secret, DIGITS, VALUES};
 use lichen_babe::vsss::{deal, Dealer};
 use lichen_btc::adaptor::AdaptorSig;
@@ -17,7 +17,7 @@ use lichen_btc::keys::Seed;
 use lichen_btc::regtest::Regtest;
 use lichen_btc::secp256k1::schnorr;
 use lichen_contract::{ContractParams, Core, PartyKeys, PartyPubKeys, Presign, Role, Terms};
-use lichen_wots::WotsSig;
+use lichen_wots::{WotsSecret, WotsSig};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
@@ -156,7 +156,7 @@ fn map_digits(sig: &[Vec<u8>], f: impl Fn(&[u8]) -> Vec<u8>) -> Vec<Vec<u8>> {
 
 /// A digit hashed forward: the chain reaches the key, the checksum doesn't.
 fn forged(sig: &WotsSig) -> WotsSig {
-    let n = (0..127).find(|n| sig.digits[*n] < 15).unwrap();
+    let n = (0..sig.params.message_digits as usize).find(|n| sig.digits[*n] < 15).unwrap();
     let mut f = sig.clone();
     f.digits[n] += 1;
     f.hashes[n] = hash160(&f.hashes[n]);
@@ -184,6 +184,15 @@ fn a_winternitz_assert_and_its_challenge_reveal_the_secrets() {
     for wire in [other, raised, negative, long] {
         assert!(rt.test_accept(&d.tx("assert", Graph::assert_wire_wots(&wire))).is_err());
     }
+    // nor one the key made of a message with a padding bit set, which the challenge couldn't copy
+    let secret = WotsSecret::from_entropy(wots_params(), hub_seed().derive_bytes("babe/wots/pi1")[..32].try_into().unwrap());
+    assert_eq!(secret.public(), pk);
+    let mut padded = honest.message();
+    *padded.last_mut().unwrap() ^= 1;
+    let wire = secret.sign(&padded).unwrap().consumption_order();
+    let err = rt.test_accept(&d.tx("assert", Graph::assert_wire_wots(&wire))).unwrap_err();
+    assert!(err.contains("NUMEQUALVERIFY"), "{err}");
+    assert_eq!(d.g.tail.pi1.read(&wire), None);
 
     let assert_tx = d.assert_tx(&wots);
     let assert_vsize = rt.test_accept(&assert_tx).unwrap();
@@ -210,7 +219,7 @@ fn a_winternitz_assert_and_its_challenge_reveal_the_secrets() {
 
     let challenge_tx = d.challenge_tx(&read, &d.digits);
     let challenge_vsize = rt.test_accept(&challenge_tx).unwrap();
-    assert_eq!(challenge_tx.input[0].witness.len(), 2 + 2 * 131 + DIGITS + 2, "the stack: 2 signatures, 262 of π1's, 254 completions, the leaf and its control block");
+    assert_eq!(challenge_tx.input[0].witness.len(), 2 + 2 * 195 + DIGITS + 2, "the stack: 2 signatures, 390 of π1's, 381 completions, the leaf and its control block");
     let (challenge_id, _) = rt.send_and_confirm(&challenge_tx).unwrap();
     println!("assert {assert_vsize} vB, challenge_assert {challenge_vsize} vB");
 
@@ -327,9 +336,9 @@ fn winternitz_against_lamport() {
     for r in &rows {
         println!("{:<11} {:>12} {:>14} {:>10} {:>16} {:>18} {:>14}", r.0, r.1, r.2, r.3, r.4, r.5, r.6);
     }
-    // 2 + 262 + 254 initial elements (limit 1,000); 256 signature checks at 50 each against 50 + the witness's bytes (BIP 342)
+    // 2 + 390 + 381 initial elements (limit 1,000); 383 signature checks at 50 each against 50 + the witness's bytes (BIP 342)
     let (_, _, _, _, _, witness, _) = rows[1];
-    println!("challenge sigops budget: {} used of {}", 50 * 256, 50 + witness);
-    assert!(50 * 256 <= 50 + witness);
+    println!("challenge sigops budget: {} used of {}", 50 * (DIGITS + 2), 50 + witness);
+    assert!(50 * (DIGITS + 2) <= 50 + witness);
     assert!(a_w < a && c_w < c);
 }

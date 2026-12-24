@@ -19,7 +19,7 @@
 //! hub signs the same digits paired into four-bit ones and a checksum; the
 //! leaf ([`wots_reveal_verify`]) verifies the copied signature, checksum
 //! included, and splits each digit into the two 2-bit ones it selects keys
-//! with. `assert` is 4.3 kvB smaller and `challenge_assert` 3.7 kvB, and π1 can't be forged by
+//! with. `assert` is 6.5 kvB smaller and `challenge_assert` 5.6 kvB, and π1 can't be forged by
 //! hashing a digit forward. The dealing, adaptor keys and pre-signatures
 //! are the same. What reads a posted signature must read it as the script
 //! does ([`script_digit`]).
@@ -368,6 +368,20 @@ mod tests {
         for v in [0, 3] {
             let all = vec![v; DIGITS];
             assert_eq!(wots_digits(&read_wots(&key.public(), &key.sign(&all)).unwrap()), all);
+        }
+    }
+
+    #[test]
+    fn a_signature_with_a_padding_bit_set_is_not_read() {
+        let key = WotsKey::new(&Seed::from_label("hub"));
+        let pk = key.public();
+        let msg = nibbles_to_msg(&vec![3; DIGITS]);
+        for flip in [0x01, 0x08, 0x10, 0x20] {
+            let mut bad = msg.clone();
+            bad[WOTS_BYTES as usize - 1] ^= flip;
+            let sig = key.0.sign(&bad).expect("a message of the key's size");
+            assert!(pk.verify(&sig).is_ok());
+            assert!(read_wots(&pk, &sig.consumption_order()).is_none());
         }
     }
 

@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use ark_bn254::{Bn254, Fr};
+use ark_bls12_381::{Bls12_381, Fr};
 use ark_groth16::Groth16;
 use ark_relations::lc;
 use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError};
@@ -33,7 +33,7 @@ fn main() {
         _ => (78, 10),
     };
     let rng = &mut StdRng::seed_from_u64(5);
-    let (_, vk) = Groth16::<Bn254>::circuit_specific_setup(One, rng).unwrap();
+    let (_, vk) = Groth16::<Bls12_381>::circuit_specific_setup(One, rng).unwrap();
     let y = [Fr::from(1u64)];
     println!("(N, M) = ({n}, {m}), {} cores", std::thread::available_parallelism().map_or(1, |c| c.get()));
 
@@ -59,7 +59,7 @@ fn main() {
     println!("alice: {} opened shares checked in {vsss:.1?}, the instances rebuilt in {alice:.1?}", n - m);
 
     let one = instance(&seeds[n - 1], &shares[n - 1], &vk, &y).0;
-    let size = one.gc.size() + std::mem::size_of_val(&one.table[..]) + 128 + 32;
+    let size = one.gc.size() + std::mem::size_of_val(&one.table[..]) + 160 + 32;
     let commit_bytes = dealing.commitments.len() * VALUES * (n - m + 1) * 33;
     println!(
         "alice stores {m} instances: {:.0} MiB, and the commitments: {:.1} MiB",

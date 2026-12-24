@@ -94,7 +94,7 @@ fn challenge_assert_reveals_the_asserted_secrets() {
     assert!(err.contains("Invalid Schnorr signature"), "{err}");
 
     let args = with_hub(&sigs);
-    assert_eq!(args.len(), 2 * DIGITS + 1, "509 elements, within the 1,000");
+    assert_eq!(args.len(), 2 * DIGITS + 1, "763 elements, within the 1,000");
     challenge_tx.input[0].witness = witness(&args, &challenge_tree, "challenge");
     let challenge_vsize = challenge_tx.vsize();
     let (challenge_id, _) = rt.send_and_confirm(&challenge_tx).unwrap();
@@ -110,9 +110,9 @@ fn challenge_assert_reveals_the_asserted_secrets() {
     }
 }
 
-/// Tapscript's initial stack: 1,000 elements pass, 1,017 (bit by bit:
-/// a preimage and a signature for each of π1's 508 bits, and the hub's
-/// signature) don't.
+/// Tapscript's initial stack: 1,000 elements pass, 1,017 don't. Bit by bit
+/// (a preimage and a signature for each of π1's 762 bits, and the hub's
+/// signature) would be 1,525.
 #[test]
 fn the_initial_stack_is_at_most_1000() {
     let rt = Regtest::start_standard().unwrap();
