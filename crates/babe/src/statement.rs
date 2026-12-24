@@ -2,8 +2,9 @@
 //! proving ([`crate::graph`]), the hub's statement (an L2's guest):
 //! RISC Zero's (its guest's receipt wrapped in Groth16, [`crate::risc0`]),
 //! SP1's (its program's proof in Groth16, [`crate::sp1`], under SP1's
-//! public key or the contract's own), both on BN254, or the mock (a Groth16
-//! proof of a toy circuit, for tests of the protocol), on either curve.
+//! public key or the contract's own), or the mock (a Groth16 proof of a toy
+//! circuit, for tests of the protocol). RISC Zero's and SP1's public key are
+//! on BN254; a contract's own key and the mock, on either curve.
 //! Either way its public input is the contract's journal, fixed at opening.
 //! And a proof's encoding, and π1 read back from the bits `assert` signs.
 //!
@@ -29,7 +30,7 @@ pub enum Kind {
     /// SP1's proof of the hub's statement program (its verifying key's
     /// hash, big-endian), in Groth16 under SP1's public key.
     Sp1([u8; 32]),
-    /// The same, under a key of the contract's own setup.
+    /// The same, under a key of the contract's own setup, on its curve.
     Sp1Own([u8; 32], Arc<crate::sp1::Key>),
     /// A proof anyone can make: for tests of the protocol, not of the
     /// claim.
@@ -54,7 +55,8 @@ pub enum Proof {
 impl Kind {
     pub fn suite(&self) -> Suite {
         match self {
-            Kind::Risc0(_) | Kind::Sp1(_) | Kind::Sp1Own(..) => Suite::Bn254,
+            Kind::Risc0(_) | Kind::Sp1(_) => Suite::Bn254,
+            Kind::Sp1Own(_, key) => key.suite(),
             Kind::Mock(suite) => *suite,
         }
     }
@@ -64,7 +66,7 @@ impl Kind {
         match self {
             Kind::Risc0(id) => bn254(crate::risc0::verifying_key(), crate::risc0::public_inputs(id, journal).to_vec()),
             Kind::Sp1(vkey) => bn254(crate::sp1::verifying_key(), crate::sp1::public_inputs(vkey, journal).to_vec()),
-            Kind::Sp1Own(vkey, key) => bn254(key.verifying_key().clone(), crate::sp1::public_inputs(vkey, journal).to_vec()),
+            Kind::Sp1Own(vkey, key) => key.statement(vkey, journal),
             Kind::Mock(Suite::Bn254) => Statement::Bn254(Box::new(bn254::proof::mock(journal))),
             Kind::Mock(Suite::Bls12_381) => Statement::Bls12_381(Box::new(bls12_381::proof::mock(journal))),
         }
@@ -138,8 +140,8 @@ pub fn proof_from_bytes(suite: Suite, b: &[u8]) -> Option<Proof> {
 
 /// A proof from a Groth16 seal (A, B, C, each coordinate big-endian, B's as
 /// `x.c1, x.c0, y.c1, y.c0`; 256 bytes on BN254, RISC Zero's and SP1's, as
-/// gnark and Solidity write it; 384 on BLS12-381, as gnark writes a proof
-/// uncompressed): its points on the curve, in the group.
+/// gnark and Solidity write it; 384 on BLS12-381, SP1's, as gnark writes a
+/// proof uncompressed): its points on the curve, in the group.
 pub fn proof_from_seal(suite: Suite, seal: &[u8]) -> Result<Proof> {
     Ok(match suite {
         Suite::Bn254 => Proof::Bn254(bn254::proof::proof_from_seal(seal)?),
