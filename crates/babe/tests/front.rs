@@ -3,10 +3,12 @@
 //! (`Front::wrongly_challenged`, the hub by default).
 
 use lichen_babe::graph::{link_leaf, Front, FrontLink, Graph, Payout, Pi1, Tail, Windows};
-use lichen_babe::reveal::{AdaptorKeys, LamportKey};
-use lichen_babe::setup::DIGITS;
+use lichen_babe::reveal::{AdaptorKeys, LamportKey, WotsKey};
+use lichen_babe::setup::VALUES;
+use lichen_babe::Suite;
 use lichen_btc::bitcoin::{Amount, OutPoint, ScriptBuf, TxOut, Txid};
 use lichen_btc::keys::Seed;
+use lichen_btc::secp256k1::XOnlyPublicKey;
 use lichen_contract::{ContractParams, Core, PartyKeys, PartyPubKeys, Presign, Role, Terms, ANCHOR};
 
 /// A front of one link, `request`, with `extra` outputs; its other
@@ -44,14 +46,18 @@ impl Front for OneLink {
     }
 }
 
-fn graph(extra: Vec<TxOut>, wrongly: Option<Payout>) -> anyhow::Result<Graph> {
+fn graph(suite: Suite, extra: Vec<TxOut>, wrongly: Option<Payout>) -> anyhow::Result<Graph> {
+    let seed = Seed::from_label("hub/prover");
+    let pi1 = Pi1::Lamport(LamportKey::new(&seed, suite.digits()).public());
+    graph_with(pi1, AdaptorKeys::new(&seed, suite.digits()).public(), extra, wrongly)
+}
+
+fn graph_with(pi1: Pi1, adaptor: Vec<[XOnlyPublicKey; VALUES]>, extra: Vec<TxOut>, wrongly: Option<Payout>) -> anyhow::Result<Graph> {
     let alice = PartyKeys::from_seed(Role::User, Seed::from_label("alice"));
     let hub = PartyKeys::from_seed(Role::Hub, Seed::from_label("hub"));
     let terms = Terms { id: 1, unit: Amount::from_sat(1_000), bits: 10, low_bits: 0, deposit: 400, t_close: 100_000, reserve_alice: Amount::from_sat(20_000), reserve_hub: Amount::from_sat(100_000), rest: 0, no_equiv: false };
     let front = OneLink { terms, params: ContractParams::regtest(Amount::ZERO), pubs: [alice.public(), hub.public()], close: ScriptBuf::from_bytes(vec![0x51, 0x20, 7]), extra, wrongly };
-    let seed = Seed::from_label("hub/prover");
-    let pi1 = Pi1::Lamport(LamportKey::new(&seed, DIGITS).public());
-    let tail = Tail { pi1, adaptor: AdaptorKeys::new(&seed, DIGITS).public(), hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 } };
+    let tail = Tail { pi1, adaptor, hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 } };
     Graph::new(Box::new(front), tail)
 }
 
@@ -68,9 +74,18 @@ fn slot(sats: u64) -> TxOut {
 }
 
 #[test]
-fn a_links_extra_outputs_follow_its_anchor() {
-    let plain = presign(&graph(vec![], None).unwrap()).unwrap();
-    let with = presign(&graph(vec![slot(330), slot(1_000)], None).unwrap()).unwrap();
+fn a_links_extra_outputs_follow_its_anchor_on_bn254() {
+    a_links_extra_outputs_follow_its_anchor(Suite::Bn254);
+}
+
+#[test]
+fn a_links_extra_outputs_follow_its_anchor_on_bls12_381() {
+    a_links_extra_outputs_follow_its_anchor(Suite::Bls12_381);
+}
+
+fn a_links_extra_outputs_follow_its_anchor(suite: Suite) {
+    let plain = presign(&graph(suite, vec![], None).unwrap()).unwrap();
+    let with = presign(&graph(suite, vec![slot(330), slot(1_000)], None).unwrap()).unwrap();
     let (p, w) = (named(&plain, "request"), named(&with, "request"));
     assert_eq!(p.tx.output.len(), 2, "the chain's output and the anchor");
     assert_eq!(w.tx.output.len(), 4);
@@ -81,13 +96,22 @@ fn a_links_extra_outputs_follow_its_anchor() {
     let less = p.tx.output[0].value - w.tx.output[0].value;
     assert!(less > Amount::from_sat(1_330) && less < Amount::from_sat(1_330 + 100), "{less}");
     // a dust extra output, or one the chain can't carry, is refused
-    assert!(presign(&graph(vec![slot(329)], None).unwrap()).is_err());
-    assert!(presign(&graph(vec![slot(2_000_000)], None).unwrap()).is_err());
+    assert!(presign(&graph(suite, vec![slot(329)], None).unwrap()).is_err());
+    assert!(presign(&graph(suite, vec![slot(2_000_000)], None).unwrap()).is_err());
 }
 
 #[test]
-fn wrongly_challenged_pays_the_hub_unless_the_front_chooses() {
-    let g = graph(vec![], None).unwrap();
+fn wrongly_challenged_pays_the_hub_unless_the_front_chooses_on_bn254() {
+    wrongly_challenged_pays_the_hub_unless_the_front_chooses(Suite::Bn254);
+}
+
+#[test]
+fn wrongly_challenged_pays_the_hub_unless_the_front_chooses_on_bls12_381() {
+    wrongly_challenged_pays_the_hub_unless_the_front_chooses(Suite::Bls12_381);
+}
+
+fn wrongly_challenged_pays_the_hub_unless_the_front_chooses(suite: Suite) {
+    let g = graph(suite, vec![], None).unwrap();
     let hub = g.core().pubs[1].payout_spk.clone();
     let set = presign(&g).unwrap();
     for k in 0..2 {
@@ -95,11 +119,40 @@ fn wrongly_challenged_pays_the_hub_unless_the_front_chooses() {
         assert_eq!(w.tx.output.len(), 1);
         assert_eq!(w.tx.output[0].script_pubkey, hub, "everything to the hub");
     }
-    let g = graph(vec![], Some(Payout::Other("half"))).unwrap();
+    let g = graph(suite, vec![], Some(Payout::Other("half"))).unwrap();
     let alice = g.core().pubs[0].payout_spk.clone();
     let set = presign(&g).unwrap();
     for name in ["wrongly_challenged_1", "success"] {
         let outs = &named(&set, name).tx.output;
         assert_eq!((outs.len(), &outs[0].script_pubkey), (1, &alice), "{name}: as success");
     }
+}
+
+/// A graph's suite is that of its π1 key, which the adaptor keys must
+/// match.
+#[test]
+fn a_graph_of_mixed_suites_or_of_none_is_refused() {
+    let seed = Seed::from_label("hub/prover");
+    let suites = [Suite::Bn254, Suite::Bls12_381];
+    let pi1s = |s: Suite| [Pi1::Lamport(LamportKey::new(&seed, s.digits()).public()), Pi1::Wots(WotsKey::new(s, &seed).public())];
+    for s in suites {
+        for pi1 in pi1s(s) {
+            for of in suites {
+                let adaptor = AdaptorKeys::new(&seed, of.digits()).public();
+                let g = graph_with(pi1.clone(), adaptor, vec![], None);
+                assert_eq!(g.is_ok(), s == of, "π1 of {s:?}, adaptor keys of {of:?}");
+                if let Ok(g) = g {
+                    assert_eq!(g.tail.pi1.suite(), Some(s));
+                }
+            }
+        }
+    }
+    let odd = Pi1::Lamport(LamportKey::new(&seed, 300).public());
+    assert_eq!(odd.suite(), None);
+    assert!(graph_with(odd, AdaptorKeys::new(&seed, 300).public(), vec![], None).is_err());
+    let Pi1::Wots(mut short) = pi1s(Suite::Bls12_381)[1].clone() else { unreachable!() };
+    short.digits.pop();
+    let short = Pi1::Wots(short);
+    assert_eq!(short.suite(), None);
+    assert!(graph_with(short, AdaptorKeys::new(&seed, Suite::Bls12_381.digits()).public(), vec![], None).is_err());
 }

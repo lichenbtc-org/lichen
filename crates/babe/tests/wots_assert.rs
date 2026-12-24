@@ -7,9 +7,10 @@
 //! the script does.
 
 use lichen_babe::graph::{link_args, link_leaf, Front, FrontLink, Graph, Payout, Pi1, Tail, Windows};
-use lichen_babe::reveal::{check_presigs, complete, extract, extract_wots, points, read_wots, reveal_args, reveal_args_wots, wots_digits, AdaptorKeys, LamportKey, WotsKey, wots_params};
-use lichen_babe::setup::{Secret, DIGITS, VALUES};
+use lichen_babe::reveal::{check_presigs, complete, extract, extract_wots, points, read_wots, reveal_args, reveal_args_wots, wots_digits, AdaptorKeys, LamportKey, WotsKey};
+use lichen_babe::setup::{Secret, VALUES};
 use lichen_babe::vsss::{deal, Dealer};
+use lichen_babe::Suite;
 use lichen_btc::adaptor::AdaptorSig;
 use lichen_btc::bitcoin::{Amount, Transaction, TxOut};
 use lichen_btc::hash160;
@@ -76,6 +77,7 @@ struct Dispute {
 
 impl Dispute {
     fn new(rt: &Regtest, pi1: Pi1) -> Dispute {
+        let suite = pi1.suite().unwrap();
         let rng = &mut ChaCha20Rng::seed_from_u64(7);
         let alice = PartyKeys::from_seed(Role::User, Seed::from_label("alice"));
         let hub = PartyKeys::from_seed(Role::Hub, Seed::from_label("hub"));
@@ -92,7 +94,7 @@ impl Dispute {
             no_equiv: false,
         };
         let front = OneLink { terms, params: ContractParams::regtest(Amount::ZERO), pubs: [alice.public(), hub.public()] };
-        let akeys = AdaptorKeys::new(&hub_seed(), DIGITS);
+        let akeys = AdaptorKeys::new(&hub_seed(), suite.digits());
         let tail = Tail { pi1, adaptor: akeys.public(), hmsg: vec![[1; 32], [2; 32]], windows: Windows { delta2: 3, delta1: 3 } };
         let g = Graph::new(Box::new(front), tail).unwrap();
 
@@ -100,12 +102,12 @@ impl Dispute {
         let set = g.presign(funded).unwrap();
 
         // the user's dealing, and the hub's pre-signatures on challenge_assert
-        let (dealer, dealing) = deal(DIGITS, 2, rng);
+        let (dealer, dealing) = deal(suite.digits(), 2, rng);
         let msg = Graph::link_sighash(&set, "challenge_assert").unwrap();
         let pts = points(&dealing);
         let presigs = akeys.presign(&msg, &pts);
         assert!(check_presigs(&akeys.public(), &msg, &pts, &presigs));
-        let digits = (0..DIGITS).map(|_| (rng.next_u32() % 4) as u8).collect();
+        let digits = (0..suite.digits()).map(|_| (rng.next_u32() % 4) as u8).collect();
 
         let d = Dispute { g, set, hub, alice, dealer, presigs, digits };
         rt.mine(6).unwrap();
@@ -164,9 +166,18 @@ fn forged(sig: &WotsSig) -> WotsSig {
 }
 
 #[test]
-fn a_winternitz_assert_and_its_challenge_reveal_the_secrets() {
+fn a_winternitz_assert_and_its_challenge_reveal_the_secrets_on_bn254() {
+    a_winternitz_assert_and_its_challenge_reveal_the_secrets(Suite::Bn254);
+}
+
+#[test]
+fn a_winternitz_assert_and_its_challenge_reveal_the_secrets_on_bls12_381() {
+    a_winternitz_assert_and_its_challenge_reveal_the_secrets(Suite::Bls12_381);
+}
+
+fn a_winternitz_assert_and_its_challenge_reveal_the_secrets(suite: Suite) {
     let rt = Regtest::start_standard().unwrap();
-    let wots = WotsKey::new(&hub_seed());
+    let wots = WotsKey::new(suite, &hub_seed());
     let d = Dispute::new(&rt, Pi1::Wots(wots.public()));
     let pk = wots.public();
     let sig = wots.sign(&d.digits);
@@ -177,22 +188,24 @@ fn a_winternitz_assert_and_its_challenge_reveal_the_secrets() {
     let bad = d.tx("assert", Graph::assert_wire_wots(&forged(&honest).consumption_order()));
     assert!(rt.test_accept(&bad).is_err());
     // so does a signature of another key, a digit raised without its hash, a negative digit, a 5-byte one
-    let other = WotsKey::new(&Seed::from_label("another")).sign(&d.digits);
+    let other = WotsKey::new(suite, &Seed::from_label("another")).sign(&d.digits);
     let raised = map_digits(&sig, |e| if e == [3] { vec![4] } else { e.to_vec() });
     let negative = map_digits(&sig, |e| if e == [3] { vec![0x83] } else { e.to_vec() });
     let long = map_digits(&sig, |e| if e == [3] { vec![3, 0, 0, 0, 0] } else { e.to_vec() });
     for wire in [other, raised, negative, long] {
         assert!(rt.test_accept(&d.tx("assert", Graph::assert_wire_wots(&wire))).is_err());
     }
-    // nor one the key made of a message with a padding bit set, which the challenge couldn't copy
-    let secret = WotsSecret::from_entropy(wots_params(), hub_seed().derive_bytes("babe/wots/pi1")[..32].try_into().unwrap());
-    assert_eq!(secret.public(), pk);
-    let mut padded = honest.message();
-    *padded.last_mut().unwrap() ^= 1;
-    let wire = secret.sign(&padded).unwrap().consumption_order();
-    let err = rt.test_accept(&d.tx("assert", Graph::assert_wire_wots(&wire))).unwrap_err();
-    assert!(err.contains("NUMEQUALVERIFY"), "{err}");
-    assert_eq!(d.g.tail.pi1.read(&wire), None);
+    if suite == Suite::Bls12_381 {
+        // nor one the key made of a message with a padding bit set, which the challenge couldn't copy
+        let secret = WotsSecret::from_entropy(suite.wots_params(), hub_seed().derive_bytes("babe/wots/pi1")[..32].try_into().unwrap());
+        assert_eq!(secret.public(), pk);
+        let mut padded = honest.message();
+        *padded.last_mut().unwrap() ^= 1;
+        let wire = secret.sign(&padded).unwrap().consumption_order();
+        let err = rt.test_accept(&d.tx("assert", Graph::assert_wire_wots(&wire))).unwrap_err();
+        assert!(err.contains("NUMEQUALVERIFY"), "{err}");
+        assert_eq!(d.g.tail.pi1.read(&wire), None);
+    }
 
     let assert_tx = d.assert_tx(&wots);
     let assert_vsize = rt.test_accept(&assert_tx).unwrap();
@@ -219,7 +232,11 @@ fn a_winternitz_assert_and_its_challenge_reveal_the_secrets() {
 
     let challenge_tx = d.challenge_tx(&read, &d.digits);
     let challenge_vsize = rt.test_accept(&challenge_tx).unwrap();
-    assert_eq!(challenge_tx.input[0].witness.len(), 2 + 2 * 195 + DIGITS + 2, "the stack: 2 signatures, 390 of π1's, 381 completions, the leaf and its control block");
+    let elements = match suite {
+        Suite::Bn254 => 2 + 2 * 131 + 254 + 2,
+        Suite::Bls12_381 => 2 + 2 * 195 + 381 + 2,
+    };
+    assert_eq!(challenge_tx.input[0].witness.len(), elements, "the stack: 2 signatures, π1's (262 or 390), its completions (254 or 381), the leaf and its control block");
     let (challenge_id, _) = rt.send_and_confirm(&challenge_tx).unwrap();
     println!("assert {assert_vsize} vB, challenge_assert {challenge_vsize} vB");
 
@@ -229,9 +246,18 @@ fn a_winternitz_assert_and_its_challenge_reveal_the_secrets() {
 }
 
 #[test]
-fn a_digit_a_relayer_re_encodes_reads_the_same() {
+fn a_digit_a_relayer_re_encodes_reads_the_same_on_bn254() {
+    a_digit_a_relayer_re_encodes_reads_the_same(Suite::Bn254);
+}
+
+#[test]
+fn a_digit_a_relayer_re_encodes_reads_the_same_on_bls12_381() {
+    a_digit_a_relayer_re_encodes_reads_the_same(Suite::Bls12_381);
+}
+
+fn a_digit_a_relayer_re_encodes_reads_the_same(suite: Suite) {
     let rt = Regtest::start_standard().unwrap();
-    let wots = WotsKey::new(&hub_seed());
+    let wots = WotsKey::new(suite, &hub_seed());
     let d = Dispute::new(&rt, Pi1::Wots(wots.public()));
     let pk = wots.public();
     let sig = wots.sign(&d.digits);
@@ -261,9 +287,18 @@ fn a_digit_a_relayer_re_encodes_reads_the_same() {
 }
 
 #[test]
-fn a_miner_may_include_digits_non_minimally() {
+fn a_miner_may_include_digits_non_minimally_on_bn254() {
+    a_miner_may_include_digits_non_minimally(Suite::Bn254);
+}
+
+#[test]
+fn a_miner_may_include_digits_non_minimally_on_bls12_381() {
+    a_miner_may_include_digits_non_minimally(Suite::Bls12_381);
+}
+
+fn a_miner_may_include_digits_non_minimally(suite: Suite) {
     let rt = Regtest::start_standard().unwrap();
-    let wots = WotsKey::new(&hub_seed());
+    let wots = WotsKey::new(suite, &hub_seed());
     let d = Dispute::new(&rt, Pi1::Wots(wots.public()));
     let pk = wots.public();
     let sig = wots.sign(&d.digits);
@@ -302,11 +337,20 @@ fn a_miner_may_include_digits_non_minimally() {
 /// `challenge_assert`, and what the Winternitz challenge leaf asks of the
 /// interpreter.
 #[test]
-fn winternitz_against_lamport() {
+fn winternitz_against_lamport_on_bn254() {
+    winternitz_against_lamport(Suite::Bn254);
+}
+
+#[test]
+fn winternitz_against_lamport_on_bls12_381() {
+    winternitz_against_lamport(Suite::Bls12_381);
+}
+
+fn winternitz_against_lamport(suite: Suite) {
     let rt = Regtest::start_standard().unwrap();
     let mut rows = vec![];
 
-    let key = LamportKey::new(&hub_seed(), DIGITS);
+    let key = LamportKey::new(&hub_seed(), suite.digits());
     let d = Dispute::new(&rt, Pi1::Lamport(key.public()));
     let assert_tx = d.tx("assert", Graph::assert_wire(&key.sign(&d.digits)));
     let a = rt.test_accept(&assert_tx).unwrap();
@@ -319,9 +363,10 @@ fn winternitz_against_lamport() {
     let Pi1::Lamport(lpub) = &d.g.tail.pi1 else { unreachable!() };
     let (got, secrets) = extract(lpub, &d.presigs, &link_args(&rt.get_tx(&id).unwrap())).unwrap();
     assert_eq!((got, secrets), (d.digits.clone(), d.secrets()));
+    let lamport_elements = challenge_tx.input[0].witness.len();
     rows.push(("Lamport", d.leaf_len("assert"), assert_tx.input[0].witness.size(), a, d.leaf_len("challenge_assert"), challenge_tx.input[0].witness.size(), c));
 
-    let wots = WotsKey::new(&hub_seed());
+    let wots = WotsKey::new(suite, &hub_seed());
     let d = Dispute::new(&rt, Pi1::Wots(wots.public()));
     let assert_tx = d.assert_tx(&wots);
     let a_w = rt.test_accept(&assert_tx).unwrap();
@@ -332,13 +377,14 @@ fn winternitz_against_lamport() {
     rt.send_and_confirm(&challenge_tx).unwrap();
     rows.push(("Winternitz", d.leaf_len("assert"), assert_tx.input[0].witness.size(), a_w, d.leaf_len("challenge_assert"), challenge_tx.input[0].witness.size(), c_w));
 
+    println!("{suite:?}: challenge_assert witness elements (leaf and control block included): Lamport {lamport_elements}, Winternitz {}", challenge_tx.input[0].witness.len());
     println!("{:<11} {:>12} {:>14} {:>10} {:>16} {:>18} {:>14}", "π1 key", "assert leaf", "assert witness", "assert vB", "challenge leaf", "challenge witness", "challenge vB");
     for r in &rows {
         println!("{:<11} {:>12} {:>14} {:>10} {:>16} {:>18} {:>14}", r.0, r.1, r.2, r.3, r.4, r.5, r.6);
     }
-    // 2 + 390 + 381 initial elements (limit 1,000); 383 signature checks at 50 each against 50 + the witness's bytes (BIP 342)
+    // 2 + 262 + 254 or 2 + 390 + 381 initial elements (limit 1,000); 256 or 383 signature checks at 50 each against 50 + the witness's bytes (BIP 342)
     let (_, _, _, _, _, witness, _) = rows[1];
-    println!("challenge sigops budget: {} used of {}", 50 * (DIGITS + 2), 50 + witness);
-    assert!(50 * (DIGITS + 2) <= 50 + witness);
+    println!("challenge sigops budget: {} used of {}", 50 * (suite.digits() + 2), 50 + witness);
+    assert!(50 * (suite.digits() + 2) <= 50 + witness);
     assert!(a_w < a && c_w < c);
 }
