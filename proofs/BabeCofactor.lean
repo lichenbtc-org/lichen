@@ -1,4 +1,5 @@
 import BabeCofactor.Masks
+import BabeCofactor.Gate
 
 /-!
 # The cofactor lemmas of the BABE garbled circuit on BLS12-381
