@@ -1,12 +1,7 @@
 //! BABE's garbled circuit for `π ↦ r·π` (§5.6, Construction 2), `r`
-//! hard-coded, on BLS12-381's G1.
+//! hard-coded.
 //!
-//! `r` is garbled as the integer `h_eff·s`, `s = r/h_eff` mod G1's order
-//! and `h_eff = 1 − z` its effective cofactor: 319 bits, `r·π` for π in
-//! G1, and for any other point of the curve `r` times its G1 part
-//! ([`g1_part`]), so no subgroup check is needed in gates.
-//!
-//! - **The Boolean part** ([`crate::gadget`]), garbled privacy-free
+//! - **The Boolean part** ([`crate::bn254::gadget`]), garbled privacy-free
 //!   (π is public, Lamport-signed on chain): free XOR and NOT, one
 //!   ciphertext an AND (Zahur, Rosulek, Evans 2015, privacy-free half
 //!   gates). The evaluator knows every wire's value; only the labels are
@@ -18,61 +13,23 @@
 //!   both labels: `H(L^u) + u·c`. The constant feature's term is public,
 //!   `D_ij0 − Σ_k s_ijk`, so the `s` cancel in the sum. Entries that are
 //!   zero for every `r_i` (Lemma 5's zeros) are left out: `n(8n + 3)`
-//!   field elements for equal widths, here 319 × (8 × 381 + 3).
+//!   field elements.
 //! - **Decoding**: `Q_i = (Σ_k t_ijk)_j`, Jacobian, is `λ_i`-randomized
-//!   `r_i·π + ρ_i`; `Σ 2^i Q_i = h_eff·s·π` as `Σ 2^i ρ_i = O`. The
-//!   masks are of the whole curve, as π may be.
+//!   `r_i·π + ρ_i`; `Σ 2^i Q_i = r·π` as `Σ 2^i ρ_i = O`.
 //!
 //! The input labels are the encoding key `ek`: under BABE, the Lamport
 //! key whose signature on π1 is its encoding (§6.1.3).
 
-use ark_bls12_381::{Config, Fq, Fr, G1Affine, G1Projective};
-use ark_ec::bls12::Bls12Config;
-use ark_ec::{AffineRepr, CurveGroup};
+use ark_bn254::{Fq, Fr, G1Affine, G1Projective};
+use ark_ec::CurveGroup;
 use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField, UniformRand, Zero};
 use ark_std::rand::Rng;
 
 use crate::circuit::Gate;
-use crate::field::BITS;
-use crate::gadget::{circuit, BLOCKS, OUTPUTS};
+use crate::bn254::field::BITS;
+use crate::bn254::gadget::{circuit, BLOCKS, OUTPUTS};
 
 pub type Label = u128;
-
-/// `1 − z`, G1's effective cofactor: what `clear_cofactor` multiplies by.
-const H_EFF: u64 = {
-    assert!(Config::X_IS_NEGATIVE && Config::X.len() == 1);
-    1 + Config::X[0]
-};
-
-/// The bits of the integer scalar `h_eff·s`: the DRE's rows.
-const SCALARS: usize = Fr::MODULUS_BIT_SIZE as usize + H_EFF.ilog2() as usize + 1;
-
-/// The G1 part of a point of the curve (a point of G1 itself): what the
-/// garbled circuit's output depends on.
-pub fn g1_part(p: &G1Affine) -> G1Affine {
-    let inverse = Fr::from(H_EFF).inverse().expect("h_eff is below G1's order");
-    (p.clear_cofactor() * inverse).into_affine()
-}
-
-/// The integer `h_eff·s`, `s = r/h_eff` in Fr, little-endian.
-fn scalar_bits(r: Fr) -> Vec<bool> {
-    let s = r / Fr::from(H_EFF);
-    let (low, high) = s.into_bigint().mul(&H_EFF.into());
-    let mut bits = low.to_bits_le();
-    bits.extend(high.to_bits_le());
-    assert!(!bits[SCALARS..].contains(&true));
-    bits.truncate(SCALARS);
-    bits
-}
-
-/// A finite point of the whole curve: arkworks' `rand` clears the cofactor.
-fn sample_point(rng: &mut impl Rng) -> G1Projective {
-    loop {
-        if let Some(p) = G1Affine::get_point_from_x_unchecked(Fq::rand(rng), rng.gen()) {
-            return p.into();
-        }
-    }
-}
 
 /// The feature blocks (1 to 5: x, y, x², y², xy) each Jacobian
 /// coordinate's row of `C(δ, ϕ)` reads (Lemma 5), besides the constant.
@@ -93,6 +50,7 @@ pub struct Encoding(pub Vec<[Label; 2]>);
 
 impl Encoding {
     /// The labels of `input`: what the garbler reveals for it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn encode(&self, input: &[bool]) -> Vec<Label> {
         self.0.iter().zip(input).map(|(l, b)| l[*b as usize]).collect()
     }
@@ -104,13 +62,13 @@ impl Garbled {
     pub(crate) fn has_shape(&self) -> bool {
         static ANDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         self.ands.len() == *ANDS.get_or_init(|| circuit().ands())
-            && self.dre.len() == SCALARS * BITS * ROWS.iter().map(|row| row.len()).sum::<usize>()
-            && self.constant.len() == SCALARS
+            && self.dre.len() == BITS * BITS * ROWS.iter().map(|row| row.len()).sum::<usize>()
+            && self.constant.len() == BITS
     }
 
-    /// Its size serialized: 16 bytes a label, 48 a field element.
+    /// Its size serialized: 16 bytes a label, 32 a field element.
     pub fn size(&self) -> usize {
-        16 * self.ands.len() + 48 * (self.dre.len() + 3 * self.constant.len())
+        16 * self.ands.len() + 32 * (self.dre.len() + 3 * self.constant.len())
     }
 }
 
@@ -143,8 +101,8 @@ fn coeffs(delta: bool, phi: &G1Affine) -> [[Fq; 1 + BLOCKS]; 3] {
     if delta {
         let (x2, three) = (x * x, Fq::from(3u64));
         [
-            [Fq::from(8u64), x2, -y.double(), x, z, z],
-            [Fq::from(12u64) * y, z, -(y * y + Fq::from(12u64)), three * x * y, y, -three * x2],
+            [Fq::from(6u64), x2, -y.double(), x, z, z],
+            [Fq::from(9u64) * y, z, -(y * y + Fq::from(9u64)), three * x * y, y, -three * x2],
             [-x, Fq::from(1u64), z, z, z, z],
         ]
     } else {
@@ -152,13 +110,10 @@ fn coeffs(delta: bool, phi: &G1Affine) -> [[Fq; 1 + BLOCKS]; 3] {
     }
 }
 
-/// `ρ_0, …, ρ_{n−1}`, nonzero points of the whole curve, uniform subject
-/// to `Σ 2^i ρ_i = O`.
+/// `ρ_0, …, ρ_{n−1}`, nonzero, uniform subject to `Σ 2^i ρ_i = O`.
 fn masks<R: Rng>(rng: &mut R) -> Vec<G1Affine> {
     loop {
-        let mut rho = Vec::with_capacity(SCALARS);
-        rho.push(G1Projective::zero());
-        rho.extend((1..SCALARS).map(|_| sample_point(rng)));
+        let mut rho: Vec<G1Projective> = (0..BITS).map(|_| G1Projective::rand(rng)).collect();
         let sum = rho[1..].iter().rev().fold(G1Projective::zero(), |acc, p| acc.double() + p).double();
         rho[0] = -sum;
         if rho.iter().all(|p| !p.is_zero()) {
@@ -189,10 +144,10 @@ pub fn garble<R: Rng>(r: Fr, rng: &mut R) -> (Garbled, Encoding) {
     }
     let out: Vec<Label> = c.outputs.iter().map(|w| zero[*w as usize]).collect();
 
-    let r = scalar_bits(r);
+    let r = r.into_bigint().to_bits_le();
     let rho = masks(rng);
-    let mut dre = Vec::with_capacity(SCALARS * (8 * BITS + 3));
-    let mut constant = Vec::with_capacity(SCALARS);
+    let mut dre = Vec::with_capacity(BITS * (8 * BITS + 3));
+    let mut constant = Vec::with_capacity(BITS);
     for (i, phi) in rho.iter().enumerate() {
         let cf = coeffs(r[i], phi);
         let lambda = loop {
@@ -224,9 +179,8 @@ pub fn garble<R: Rng>(r: Fr, rng: &mut R) -> (Garbled, Encoding) {
     (Garbled { ands, dre, constant }, ek)
 }
 
-/// Evaluates on `input` (π's bits, [`crate::gadget::input`]) and its
-/// labels: `r` times π's G1 part ([`g1_part`]), or `r·g` if π isn't a
-/// point of the curve.
+/// Evaluates on `input` (π's bits, [`crate::bn254::gadget::input`]) and its
+/// labels: `r·π`, or `r·g` if π isn't a point.
 pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective {
     let c = circuit();
     let v = c.values(input);
@@ -253,7 +207,7 @@ pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective 
     assert_eq!(out.len(), OUTPUTS);
 
     let mut dre = gc.dre.iter();
-    let mut q = Vec::with_capacity(SCALARS);
+    let mut q = Vec::with_capacity(BITS);
     for (i, terms) in gc.constant.iter().enumerate() {
         let mut xyz = *terms;
         for (j, sum) in xyz.iter_mut().enumerate() {
@@ -277,19 +231,9 @@ pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gadget::input;
-    use crate::statement::{mock_prove, pi1_from_bits, proof_from_seal, proof_of, pi23_to_bytes, Kind};
-    use crate::{field, setup, we};
-    use ark_ff::BigInt;
-    use ark_serialize::CanonicalSerialize;
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
+    use crate::bn254::gadget::input;
+    use ark_ec::AffineRepr;
     use std::time::Instant;
-
-    /// (0, 2), a point of order 3.
-    fn torsion() -> G1Affine {
-        G1Affine::new_unchecked(Fq::from(0u64), Fq::from(2u64))
-    }
 
     #[test]
     fn coeffs_add_points() {
@@ -319,7 +263,7 @@ mod tests {
             gc.dre.len(),
             gc.size() as f64 / (1 << 20) as f64
         );
-        assert_eq!(gc.dre.len() + 3 * gc.constant.len(), SCALARS * (8 * BITS + 3));
+        assert_eq!(gc.dre.len() + 3 * gc.constant.len(), BITS * (8 * BITS + 3), "the paper's n(8n + 3)");
         let pi: G1Affine = G1Projective::rand(rng).into();
         let x = input(&pi);
         let t = Instant::now();
@@ -334,114 +278,5 @@ mod tests {
         let mut labels = ek.encode(&x);
         labels[3] ^= 1;
         assert_ne!(evaluate(&gc, &x, &labels), pi * r);
-    }
-
-    #[test]
-    fn integer_lift_is_exact_and_preserves_the_we_scalar() {
-        let rng = &mut ChaCha20Rng::seed_from_u64(18);
-        let h = Fr::from(H_EFF);
-        assert_eq!(SCALARS, 319);
-        assert!(scalar_bits(-h)[318]);
-        let one = Fr::from(1u64);
-        for s in [Fr::from(0u64), one, -one, one / h, -one / h].into_iter().chain((0..32).map(|_| Fr::rand(rng))) {
-            let r = h * s;
-            let bits = scalar_bits(r);
-            assert_eq!(bits.len(), SCALARS);
-            let wide = BigInt::<5>::from_bits_le(&bits);
-            let expected = BigInt::<5>::from_bits_le(&s.into_bigint().to_bits_le());
-            assert_eq!(wide, expected.mul_low(&H_EFF.into()));
-            assert_eq!(Fr::from_le_bytes_mod_order(&wide.to_bytes_le()), r);
-        }
-    }
-
-    #[test]
-    fn masks_cover_the_curve_and_cancel() {
-        let rng = &mut ChaCha20Rng::seed_from_u64(19);
-        let masks = masks(rng);
-        assert_eq!(masks.len(), SCALARS);
-        assert!(masks.iter().all(|p| p.is_on_curve() && !p.is_zero()));
-        assert!(masks.iter().any(|p| !p.is_in_correct_subgroup_assuming_on_curve()));
-        let sum = masks.iter().rev().fold(G1Projective::zero(), |acc, p| acc.double() + p);
-        assert!(sum.is_zero());
-    }
-
-    #[test]
-    fn garbling_preserves_the_proof_point_and_removes_torsion() {
-        let journal = [7u8; 68];
-        let (vk, public) = (Kind::Mock.verifying_key(), Kind::Mock.public_inputs(&journal));
-        let proof = mock_prove(&journal);
-        let rng = &mut ChaCha20Rng::seed_from_u64(20);
-        let r = -Fr::from(H_EFF);
-        let (gc, ek) = garble(r, rng);
-        let eval = |bits: &[bool]| evaluate(&gc, bits, &ek.encode(bits));
-        let valid = eval(&input(&proof.a));
-        assert_eq!(valid, proof.a * r);
-        let msg = rng.gen();
-        let ct = we::encrypt(&vk, &public, &msg, r);
-        assert_eq!(we::decrypt(&ct, &valid, &proof), msg);
-
-        let torsion = torsion();
-        assert!(torsion.is_on_curve() && !torsion.is_in_correct_subgroup_assuming_on_curve());
-        let mixed = (proof.a + torsion).into_affine();
-        assert_eq!(eval(&input(&mixed)), valid);
-        assert!(eval(&input(&torsion)).is_zero());
-        let mut seal = Vec::new();
-        proof.serialize_uncompressed(&mut seal).unwrap();
-        assert_eq!(proof_from_seal(&seal).unwrap(), proof);
-        mixed.serialize_uncompressed(&mut seal[..96]).unwrap();
-        assert!(proof_from_seal(&seal).is_err());
-
-        let mut noncanonical = input(&torsion);
-        noncanonical[..field::BITS].copy_from_slice(&Fq::MODULUS.to_bits_le()[..field::BITS]);
-        assert_eq!(eval(&noncanonical), G1Affine::generator() * r);
-        assert_eq!(pi1_from_bits(&noncanonical), None);
-    }
-
-    #[test]
-    fn the_native_pi1_is_what_the_gates_compute() {
-        let journal = [7u8; 68];
-        let proof = mock_prove(&journal);
-        let rng = &mut ChaCha20Rng::seed_from_u64(22);
-        let r = Fr::rand(rng);
-        let (gc, ek) = garble(r, rng);
-
-        let in_g1: G1Affine = G1Projective::rand(rng).into();
-        let outside = sample_point(rng).into_affine();
-        assert!(!outside.is_in_correct_subgroup_assuming_on_curve());
-        let mixed = (proof.a + torsion()).into_affine();
-        for p in [in_g1, outside, mixed, torsion()] {
-            let bits = input(&p);
-            let native = pi1_from_bits(&bits).unwrap();
-            assert!(native.is_in_correct_subgroup_assuming_on_curve());
-            assert_eq!(evaluate(&gc, &bits, &ek.encode(&bits)), native * r);
-        }
-        assert_eq!(pi1_from_bits(&input(&in_g1)), Some(in_g1));
-        assert_eq!(pi1_from_bits(&input(&torsion())), Some(G1Affine::zero()));
-
-        let (b, c) = pi23_to_bytes(&proof);
-        let read = proof_of(&input(&mixed), &b, &c).unwrap();
-        assert_eq!(read, proof);
-        assert!(Kind::Mock.verify(&journal, &read));
-    }
-
-    #[test]
-    fn kept_instance_fits_and_rejects_the_previous_shape() {
-        let journal = [7u8; 68];
-        let (vk, public) = (Kind::Mock.verifying_key(), Kind::Mock.public_inputs(&journal));
-        let shares = vec![[[0; 32]; setup::VALUES]; setup::DIGITS];
-        let seed = [21; 32];
-        let (mut instance, _) = setup::instance(&seed, &shares, &vk, &public);
-        let commitment = instance.commitment();
-        assert!(setup::check_opened(&commitment, &seed, &shares, &vk, &public));
-        let bytes = instance.to_bytes();
-        println!("an instance: {} bytes, {} AND ciphertexts, {} DRE entries", bytes.len(), instance.gc.ands.len(), instance.gc.dre.len());
-        assert!(bytes.len() <= 64 * 1024 * 1024);
-        assert_eq!(setup::Instance::from_bytes(&bytes).unwrap().commitment(), commitment);
-        drop(bytes);
-        let old_rows = Fr::MODULUS_BIT_SIZE as usize;
-        instance.gc.constant.truncate(old_rows);
-        instance.gc.dre.truncate(old_rows * 8 * field::BITS);
-        assert!(!instance.has_shape());
-        assert!(setup::Instance::from_bytes(&instance.to_bytes()).is_none());
     }
 }

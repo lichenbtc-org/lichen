@@ -11,7 +11,7 @@ use ark_ec::AffineRepr;
 use ark_ff::{BigInteger, PrimeField};
 
 use crate::circuit::{Bit, Builder, Circuit};
-use crate::field::{self, bits, constant, BITS};
+use crate::bls12_381::field::{self, bits, constant, BITS};
 
 /// The features after the constant: x, y, x², y², xy.
 pub const BLOCKS: usize = 5;

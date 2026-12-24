@@ -19,15 +19,15 @@
 //! hub signs the same digits paired into four-bit ones and a checksum; the
 //! leaf ([`wots_reveal_verify`]) verifies the copied signature, checksum
 //! included, and splits each digit into the two 2-bit ones it selects keys
-//! with. `assert` is 6.5 kvB smaller and `challenge_assert` 5.6 kvB, and π1 can't be forged by
-//! hashing a digit forward. The dealing, adaptor keys and pre-signatures
+//! with. `assert` is 4.3 kvB smaller and `challenge_assert` 3.7 kvB on BN254 (6.5
+//! and 5.6 on BLS12-381), and π1 can't be forged by hashing a digit forward. The dealing, adaptor keys and pre-signatures
 //! are the same. What reads a posted signature must read it as the script
 //! does ([`script_digit`]).
 //!
 //! Two bits a step, so that the leaf's witness fits tapscript's initial
 //! stack (1,000 elements, BIP 342): a preimage and a signature a digit,
-//! 762 for π1's 381 digits, and the leaf's own two signatures. Bit by bit
-//! it would be 1,526.
+//! 508 for BN254's 254 digits and 762 for BLS12-381's 381, and the leaf's
+//! own two signatures. Bit by bit it would be 1,018 and 1,526.
 
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use lichen_btc::adaptor::{adaptor_complete, adaptor_extract, adaptor_sign, adaptor_verify, AdaptorSig};
@@ -37,10 +37,12 @@ use lichen_btc::keys::{xonly, Seed};
 use lichen_btc::script::BuilderExt;
 use lichen_btc::secp256k1::{schnorr, Keypair, Message, PublicKey, SecretKey, XOnlyPublicKey};
 use lichen_btc::{hash160, Hash160};
-use lichen_wots::{WotsExt, WotsParams, WotsPublic, WotsSecret, WotsSig};
+use lichen_wots::{WotsExt, WotsPublic, WotsSecret, WotsSig};
 
-use crate::setup::{Secret, DIGITS, VALUES};
+use crate::graph::verify_drop;
+use crate::setup::{Secret, VALUES};
 use crate::vsss::Dealing;
+use crate::Suite;
 
 /// A Lamport preimage (`OP_HASH160`).
 pub type Preimage = [u8; 20];
@@ -165,7 +167,7 @@ fn secret_of(presig: &[AdaptorSig; VALUES], value: u8, sig: &[u8]) -> Option<Sec
 /// The hub's reading of a posted `challenge_assert`: the reveal's elements,
 /// in consumption order, give each digit's value and its secret.
 pub fn extract(lamport: &LamportPub, presigs: &[[AdaptorSig; VALUES]], args: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<Secret>)> {
-    if args.len() != 2 * presigs.len() {
+    if lamport.0.len() != presigs.len() || args.len() != 2 * presigs.len() {
         return None;
     }
     args.chunks(2)
@@ -181,18 +183,16 @@ pub fn extract(lamport: &LamportPub, presigs: &[[AdaptorSig; VALUES]], args: &[V
 
 // ----- π1 under a Winternitz key -----
 
-/// π1's 381 two-bit digits as a Winternitz message: 190 nibbles
-/// (`4·d[2n] + d[2n+1]`), one of `4·d[380]` and one of 0, 96 bytes, high
-/// nibble first.
-pub const WOTS_BYTES: u32 = 96;
-const NIBBLES: usize = DIGITS / 2;
+/// BN254's 254 two-bit digits are 127 nibbles (`4·d[2n] + d[2n+1]`) and a
+/// nibble of 0, which nothing checks: 64 bytes.
+const BN254_NIBBLES: usize = 127;
 
-/// The parameters of π1's Winternitz key: 192 message digits and 3 of
-/// checksum.
-pub fn wots_params() -> WotsParams {
-    WotsParams::for_bytes(WOTS_BYTES)
-}
+/// BLS12-381's 381 are 190 nibbles, one of `4·d[380]` and one of 0, both
+/// paddings checked: 96 bytes.
+const BLS_NIBBLES: usize = 190;
 
+/// π1's digits as a Winternitz message, paired into nibbles, the last of
+/// them 0, high nibble first.
 fn nibbles_to_msg(digits: &[u8]) -> Vec<u8> {
     let mut nib: Vec<u8> = digits.chunks(2).map(|p| 4 * p[0] + p.get(1).copied().unwrap_or(0)).collect();
     nib.push(0);
@@ -201,22 +201,22 @@ fn nibbles_to_msg(digits: &[u8]) -> Vec<u8> {
 
 /// The prover's (the hub's) one-time Winternitz key for π1, in place of
 /// the [`LamportKey`].
-pub struct WotsKey(WotsSecret);
+pub struct WotsKey(Suite, WotsSecret);
 
 impl WotsKey {
-    pub fn new(seed: &Seed) -> WotsKey {
-        WotsKey(WotsSecret::from_entropy(wots_params(), seed.derive_bytes("babe/wots/pi1")[..32].try_into().unwrap()))
+    pub fn new(suite: Suite, seed: &Seed) -> WotsKey {
+        WotsKey(suite, WotsSecret::from_entropy(suite.wots_params(), seed.derive_bytes("babe/wots/pi1")[..32].try_into().unwrap()))
     }
 
     pub fn public(&self) -> WotsPublic {
-        self.0.public()
+        self.1.public()
     }
 
     /// The signature on `digits` (π1's, each below 4): its witness
     /// elements in consumption order.
     pub fn sign(&self, digits: &[u8]) -> Vec<Vec<u8>> {
-        assert!(digits.len() == DIGITS && digits.iter().all(|d| *d < VALUES as u8), "π1's digits");
-        self.0.sign(&nibbles_to_msg(digits)).expect("a message of the key's size").consumption_order()
+        assert!(digits.len() == self.0.digits() && digits.iter().all(|d| *d < VALUES as u8), "π1's digits");
+        self.1.sign(&nibbles_to_msg(digits)).expect("a message of the key's size").consumption_order()
     }
 }
 
@@ -249,8 +249,9 @@ pub fn script_digit(item: &[u8]) -> Option<u8> {
 /// [`WotsSig::consumption_order`] is the canonical encoding (minimal
 /// digits), the one to copy into a challenge.
 pub fn read_wots(pk: &WotsPublic, args: &[Vec<u8>]) -> Option<WotsSig> {
+    let suite = Suite::of_wots(pk.params)?;
     let n = pk.params.total_digits() as usize;
-    if pk.params != wots_params() || pk.digits.len() != n || args.len() != 2 * n {
+    if pk.digits.len() != n || args.len() != 2 * n {
         return None;
     }
     let mut digits = vec![0u8; n];
@@ -262,12 +263,25 @@ pub fn read_wots(pk: &WotsPublic, args: &[Vec<u8>]) -> Option<WotsSig> {
     }
     let sig = WotsSig { params: pk.params, hashes, digits };
     pk.verify(&sig).ok()?;
-    (sig.digits[NIBBLES].is_multiple_of(VALUES as u8) && sig.digits[NIBBLES + 1] == 0).then_some(sig)
+    match suite {
+        Suite::Bn254 => Some(sig),
+        Suite::Bls12_381 => (sig.digits[BLS_NIBBLES].is_multiple_of(VALUES as u8) && sig.digits[BLS_NIBBLES + 1] == 0).then_some(sig),
+    }
 }
 
-/// π1's 381 two-bit digits a signature commits to.
+/// π1's two-bit digits a signature commits to: none if its parameters are
+/// no suite's.
 pub fn wots_digits(sig: &WotsSig) -> Vec<u8> {
-    sig.digits[..=NIBBLES].iter().flat_map(|n| [n / 4, n % 4]).take(DIGITS).collect()
+    let pairs = |nibbles: &[u8]| nibbles.iter().flat_map(|n| [n / 4, n % 4]).collect::<Vec<u8>>();
+    match Suite::of_wots(sig.params) {
+        Some(suite @ Suite::Bn254) => pairs(&sig.digits[..suite.digits() / 2]),
+        Some(suite @ Suite::Bls12_381) => {
+            let mut digits = pairs(&sig.digits[..=BLS_NIBBLES]);
+            digits.truncate(suite.digits());
+            digits
+        }
+        None => vec![],
+    }
 }
 
 /// `[.., v]` to `[.., keys[v]]`, `v` in 0..4.
@@ -289,27 +303,41 @@ fn unpad(b: Builder) -> Builder {
     split(b.push_int(0).push_opcode(OP_NUMEQUALVERIFY)).push_int(0).push_opcode(OP_NUMEQUALVERIFY)
 }
 
-/// `assert`'s check: the signature, its padding canonical, its digits
-/// dropped.
+/// `assert`'s check: the signature, its digits dropped; on BLS12-381, its
+/// padding canonical too.
 pub fn wots_assert_verify(b: Builder, pk: &WotsPublic) -> Builder {
-    assert!(pk.params == wots_params(), "π1's key");
-    (0..=NIBBLES).fold(unpad(b.wots_verify(pk)), |b, _| b.push_opcode(OP_DROP))
+    match Suite::of_wots(pk.params).expect("π1's key") {
+        Suite::Bn254 => verify_drop(b, pk),
+        Suite::Bls12_381 => (0..=BLS_NIBBLES).fold(unpad(b.wots_verify(pk)), |b, _| b.push_opcode(OP_DROP)),
+    }
+}
+
+/// The two keys of nibble `n`'s halves, off the altstack.
+fn select_nibble(b: Builder, keys: &[[XOnlyPublicKey; VALUES]], n: usize) -> Builder {
+    let b = split(b.push_opcode(OP_FROMALTSTACK)).push_opcode(OP_TOALTSTACK);
+    let b = select(b, &keys[2 * n]).push_opcode(OP_CHECKSIGVERIFY);
+    select(b.push_opcode(OP_FROMALTSTACK), &keys[2 * n + 1]).push_opcode(OP_CHECKSIGVERIFY)
 }
 
 /// `challenge_assert`'s reveal under a Winternitz key: the copied signature
 /// verified again (checksum included, as `assert` verified it, so a digit
-/// hashed forward to select another key fails), the padding checked, the
-/// digits parked on the altstack (`d_0` on top); then each 2-bit digit
-/// selects the key whose signature follows in the witness.
+/// hashed forward to select another key fails), the padding dropped (on
+/// BLS12-381, checked), the digits parked on the altstack (`d_0` on top);
+/// then each 2-bit digit selects the key whose signature follows in the
+/// witness.
 pub fn wots_reveal_verify(b: Builder, pk: &WotsPublic, keys: &[[XOnlyPublicKey; VALUES]]) -> Builder {
-    assert!(pk.params == wots_params() && keys.len() == DIGITS, "π1's key, a key set a digit");
-    let b = (0..=NIBBLES).fold(unpad(b.wots_verify(pk)), |b, _| b.push_opcode(OP_TOALTSTACK));
-    let b = (0..NIBBLES).fold(b, |b, n| {
-        let b = split(b.push_opcode(OP_FROMALTSTACK)).push_opcode(OP_TOALTSTACK);
-        let b = select(b, &keys[2 * n]).push_opcode(OP_CHECKSIGVERIFY);
-        select(b.push_opcode(OP_FROMALTSTACK), &keys[2 * n + 1]).push_opcode(OP_CHECKSIGVERIFY)
-    });
-    select(b.push_opcode(OP_FROMALTSTACK), &keys[DIGITS - 1]).push_opcode(OP_CHECKSIGVERIFY)
+    let suite = Suite::of_wots(pk.params).filter(|s| keys.len() == s.digits()).expect("π1's key, a key set a digit");
+    match suite {
+        Suite::Bn254 => {
+            let b = (0..BN254_NIBBLES).fold(b.wots_verify(pk).push_opcode(OP_DROP), |b, _| b.push_opcode(OP_TOALTSTACK));
+            (0..BN254_NIBBLES).fold(b, |b, n| select_nibble(b, keys, n))
+        }
+        Suite::Bls12_381 => {
+            let b = (0..=BLS_NIBBLES).fold(unpad(b.wots_verify(pk)), |b, _| b.push_opcode(OP_TOALTSTACK));
+            let b = (0..BLS_NIBBLES).fold(b, |b, n| select_nibble(b, keys, n));
+            select(b.push_opcode(OP_FROMALTSTACK), &keys[2 * BLS_NIBBLES]).push_opcode(OP_CHECKSIGVERIFY)
+        }
+    }
 }
 
 /// The Winternitz reveal's witness elements, in consumption order: the
@@ -323,8 +351,9 @@ pub fn reveal_args_wots(sig: &WotsSig, sigs: &[schnorr::Signature]) -> Vec<Vec<u
 /// did, [`read_wots`]) gives each digit's value, the completed signature
 /// after it its secret.
 pub fn extract_wots(pk: &WotsPublic, presigs: &[[AdaptorSig; VALUES]], args: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<Secret>)> {
+    let digits = Suite::of_wots(pk.params)?.digits();
     let n = 2 * pk.params.total_digits() as usize;
-    if presigs.len() != DIGITS || args.len() != n + DIGITS {
+    if presigs.len() != digits || args.len() != n + digits {
         return None;
     }
     let digits = wots_digits(&read_wots(pk, &args[..n])?);
@@ -354,42 +383,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn digits_pair_into_nibbles_and_back() {
-        let digits: Vec<u8> = (0..DIGITS).map(|i| ((i * 7 + i / 3) % 4) as u8).collect();
+    fn digits_pair_into_nibbles_and_back(suite: Suite) {
+        let digits: Vec<u8> = (0..suite.digits()).map(|i| ((i * 7 + i / 3) % 4) as u8).collect();
         let msg = nibbles_to_msg(&digits);
-        assert_eq!(msg.len(), WOTS_BYTES as usize);
-        assert_eq!(msg[95] & 0x3f, 0, "six bits of padding");
-        let key = WotsKey::new(&Seed::from_label("hub"));
+        assert_eq!(msg.len(), suite.wots_bytes() as usize);
+        match suite {
+            Suite::Bn254 => assert_eq!(msg[63] & 0xf, 0, "a nibble of padding"),
+            Suite::Bls12_381 => assert_eq!(msg[95] & 0x3f, 0, "six bits of padding"),
+        }
+        let key = WotsKey::new(suite, &Seed::from_label("hub"));
         let sig = read_wots(&key.public(), &key.sign(&digits)).unwrap();
         assert_eq!(wots_digits(&sig), digits);
         assert_eq!(sig.message(), msg);
         // the extreme digits
         for v in [0, 3] {
-            let all = vec![v; DIGITS];
+            let all = vec![v; suite.digits()];
             assert_eq!(wots_digits(&read_wots(&key.public(), &key.sign(&all)).unwrap()), all);
         }
     }
 
     #[test]
-    fn a_signature_with_a_padding_bit_set_is_not_read() {
-        let key = WotsKey::new(&Seed::from_label("hub"));
+    fn digits_pair_into_nibbles_and_back_on_bn254() {
+        digits_pair_into_nibbles_and_back(Suite::Bn254);
+    }
+
+    #[test]
+    fn digits_pair_into_nibbles_and_back_on_bls12_381() {
+        digits_pair_into_nibbles_and_back(Suite::Bls12_381);
+    }
+
+    #[test]
+    fn a_bls12_381_signature_with_a_padding_bit_set_is_not_read() {
+        let suite = Suite::Bls12_381;
+        let key = WotsKey::new(suite, &Seed::from_label("hub"));
         let pk = key.public();
-        let msg = nibbles_to_msg(&vec![3; DIGITS]);
+        let msg = nibbles_to_msg(&vec![3; suite.digits()]);
         for flip in [0x01, 0x08, 0x10, 0x20] {
             let mut bad = msg.clone();
-            bad[WOTS_BYTES as usize - 1] ^= flip;
-            let sig = key.0.sign(&bad).expect("a message of the key's size");
+            bad[suite.wots_bytes() as usize - 1] ^= flip;
+            let sig = key.1.sign(&bad).expect("a message of the key's size");
             assert!(pk.verify(&sig).is_ok());
             assert!(read_wots(&pk, &sig.consumption_order()).is_none());
         }
     }
 
+    /// BN254's nibble of padding is checked by nothing: contracts have
+    /// their scripts so.
     #[test]
-    fn a_signature_is_read_as_the_script_reads_it_and_no_other() {
-        let key = WotsKey::new(&Seed::from_label("hub"));
+    fn a_bn254_signature_with_a_padding_bit_set_is_read() {
+        let suite = Suite::Bn254;
+        let key = WotsKey::new(suite, &Seed::from_label("hub"));
+        let digits = vec![3; suite.digits()];
+        let mut msg = nibbles_to_msg(&digits);
+        msg[suite.wots_bytes() as usize - 1] ^= 1;
+        let sig = key.1.sign(&msg).expect("a message of the key's size");
+        let read = read_wots(&key.public(), &sig.consumption_order()).unwrap();
+        assert_eq!(wots_digits(&read), digits);
+    }
+
+    fn a_signature_is_read_as_the_script_reads_it_and_no_other(suite: Suite) {
+        let key = WotsKey::new(suite, &Seed::from_label("hub"));
         let pk = key.public();
-        let digits: Vec<u8> = (0..DIGITS).map(|i| (i % 4) as u8).collect();
+        let digits: Vec<u8> = (0..suite.digits()).map(|i| (i % 4) as u8).collect();
         let sig = key.sign(&digits);
         let canonical = read_wots(&pk, &sig).unwrap();
         assert_eq!(canonical.consumption_order(), sig, "a signature from the key is canonical");
@@ -415,6 +470,15 @@ mod tests {
             assert!(read_wots(&pk, &s).is_none());
         }
         assert!(read_wots(&pk, &sig[2..]).is_none());
-        assert!(read_wots(&WotsKey::new(&Seed::from_label("another")).public(), &sig).is_none());
+        assert!(read_wots(&WotsKey::new(suite, &Seed::from_label("another")).public(), &sig).is_none());
+    }
+    #[test]
+    fn a_signature_is_read_as_the_script_reads_it_and_no_other_on_bn254() {
+        a_signature_is_read_as_the_script_reads_it_and_no_other(Suite::Bn254);
+    }
+
+    #[test]
+    fn a_signature_is_read_as_the_script_reads_it_and_no_other_on_bls12_381() {
+        a_signature_is_read_as_the_script_reads_it_and_no_other(Suite::Bls12_381);
     }
 }
