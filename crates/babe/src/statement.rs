@@ -18,6 +18,7 @@ use ark_std::rand::{rngs::StdRng, SeedableRng};
 use sha2::{Digest, Sha256};
 
 use crate::field::BITS;
+use crate::garble::g1_part;
 
 /// An image id from its hex (64 digits, surrounding space ignored).
 pub fn image_id(hex: &str) -> [u8; 32] {
@@ -120,7 +121,8 @@ pub fn pi23_to_bytes(p: &Proof<Bls12_381>) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// π1 from the 762 bits `assert` signs (x then y, little-endian; the
-/// point at infinity as (0, 0)), if they are a point of the curve.
+/// point at infinity as (0, 0)), if they are a point of the curve: its G1
+/// part ([`g1_part`]), as the garbled circuit computes on.
 pub fn pi1_from_bits(bits: &[bool]) -> Option<G1Affine> {
     if bits.len() != 2 * BITS {
         return None;
@@ -131,7 +133,7 @@ pub fn pi1_from_bits(bits: &[bool]) -> Option<G1Affine> {
         return Some(G1Affine::zero());
     }
     let p = G1Affine::new_unchecked(x, y);
-    p.is_on_curve().then_some(p)
+    p.is_on_curve().then(|| g1_part(&p))
 }
 
 /// The whole proof: π1's bits, as `assert` signs them on chain, and π2
