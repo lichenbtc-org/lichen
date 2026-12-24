@@ -171,10 +171,12 @@ impl Instance {
         let ands = (0..ands_n).map(|_| r.label()).collect::<Option<Vec<Label>>>()?;
         let dre_n = r.count(32)?;
         let const_n = r.count(96)?;
-        // the field elements: a length, then each compressed (32 bytes)
-        let flat_len = 8 + 32 * (dre_n.checked_add(const_n.checked_mul(3)?)?);
-        let flat = Vec::<Fq>::deserialize_compressed(r.take(flat_len)?).ok()?;
-        (flat.len() == dre_n + 3 * const_n).then_some(())?;
+        // the field elements: their count, checked before ark-serialize
+        // allocates that many, then each compressed (32 bytes)
+        let flat_n = dre_n.checked_add(const_n.checked_mul(3)?)?;
+        let flat = r.take(8 + 32 * flat_n)?;
+        (flat[..8] == (flat_n as u64).to_le_bytes()).then_some(())?;
+        let flat = Vec::<Fq>::deserialize_compressed(flat).ok()?;
         let (dre, rest) = (flat[..dre_n].to_vec(), &flat[dre_n..]);
         let constant = rest.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
         let table_n = r.count(32 * VALUES)?;

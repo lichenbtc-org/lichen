@@ -87,6 +87,23 @@ fn an_instance_of_one_suite_is_refused_by_the_other() {
 }
 
 #[test]
+fn an_instance_counting_other_field_elements_than_it_holds_is_refused() {
+    for suite in [Suite::Bn254, Suite::Bls12_381] {
+        for count in [1, 1 << 50, u64::MAX] {
+            let empty = [[0; 24].as_slice(), &count.to_le_bytes()].concat();
+            assert_eq!(Instance::from_bytes(suite, &empty), None);
+        }
+        let statement = Kind::Mock(suite).statement(&JOURNAL);
+        let (inst, _) = instance(&[21; 32], &vec![[[1; 32]; VALUES]; suite.digits()], &statement);
+        let mut bytes = inst.to_bytes();
+        let ands = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let count = 8 + 16 * ands + 16;
+        bytes[count..count + 8].copy_from_slice(&(1u64 << 50).to_le_bytes());
+        assert_eq!(Instance::from_bytes(suite, &bytes), None);
+    }
+}
+
+#[test]
 fn a_dealing_and_digits_of_one_suite_are_refused_by_the_other() {
     let rng = &mut ChaCha20Rng::seed_from_u64(1);
     let seed = Seed::from_label("alice/hp");
