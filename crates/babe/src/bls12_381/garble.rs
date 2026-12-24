@@ -534,4 +534,119 @@ mod tests {
             assert_eq!(evaluate(&gc, &bits, &ek.encode(&bits)), g1_part(&p) * r);
         }
     }
+
+    /// `C(δ, ϕ)·u(π)`: the triple the gate of a bit δ gives for a mask ϕ.
+    fn gate(delta: bool, phi: &G1Affine, pi: &G1Affine) -> [Fq; 3] {
+        let u = [Fq::from(1u64), pi.x, pi.y, pi.x * pi.x, pi.y * pi.y, pi.x * pi.y];
+        coeffs(delta, phi).map(|row| row.iter().zip(&u).map(|(a, b)| *a * b).sum())
+    }
+
+    /// The gate adds any two points of the curve of different x, whatever
+    /// their orders: nothing is assumed of the mask's subgroup or the input's
+    /// (docs/BABE_COFACTOR_LEMMAS.md, Lemma B (a)).
+    #[test]
+    fn coeffs_add_points_of_the_whole_curve() {
+        let rng = &mut ChaCha20Rng::seed_from_u64(25);
+        let order = Fr::MODULUS;
+        let eleven = loop {
+            let t = times(times(sample_point(rng).into_affine(), order.as_ref()), &[H_EFF / 11]);
+            if !t.is_zero() {
+                break t;
+            }
+        };
+        assert!(times(eleven, &[11]).is_zero());
+        let g: G1Affine = G1Projective::rand(rng).into();
+        let outside = [sample_point(rng).into_affine(), sample_point(rng).into_affine()];
+        assert!(outside.iter().all(|p| !p.is_in_correct_subgroup_assuming_on_curve()));
+        let points = [outside[0], outside[1], torsion(), -torsion(), eleven, g, (g + torsion()).into_affine()];
+        let mut pairs = 0;
+        for phi in &points {
+            for pi in points.iter().filter(|pi| pi.x != phi.x) {
+                let [x, y, z] = gate(true, phi, pi);
+                assert_eq!(z, pi.x - phi.x);
+                assert_eq!(G1Projective::new_unchecked(x, y, z), *phi + *pi);
+                pairs += 1;
+            }
+            assert_eq!(gate(false, phi, &g), [phi.x, phi.y, Fq::from(1u64)]);
+        }
+        assert_eq!(pairs, points.len() * points.len() - points.len() - 2);
+    }
+
+    /// At π = −ϕ the gate gives ((2y)², (2y)³, 0), a Jacobian identity: the
+    /// sum (Lemma B (b)).
+    #[test]
+    fn the_gate_at_minus_the_mask_is_the_identity() {
+        let rng = &mut ChaCha20Rng::seed_from_u64(26);
+        let g: G1Affine = G1Projective::rand(rng).into();
+        for phi in [sample_point(rng).into_affine(), torsion(), g] {
+            let d = phi.y.double();
+            let [x, y, z] = gate(true, &phi, &-phi);
+            assert_eq!([x, y, z], [d.square(), d.square() * d, Fq::zero()]);
+            assert!(!x.is_zero() && G1Projective::new_unchecked(x, y, z).is_zero());
+            assert!((phi + (-phi)).is_zero());
+        }
+    }
+
+    /// At π = ϕ the gate gives (0, 0, 0), which reads as the identity where
+    /// the sum is 2ϕ: the gate's one exceptional input (Lemma B (c)).
+    #[test]
+    fn the_gate_at_the_mask_is_all_zero_where_the_sum_is_its_double() {
+        let rng = &mut ChaCha20Rng::seed_from_u64(27);
+        let g: G1Affine = G1Projective::rand(rng).into();
+        let zero = Fq::zero();
+        assert!(G1Projective::new_unchecked(zero, zero, zero).is_zero());
+        for phi in [sample_point(rng).into_affine(), torsion(), g] {
+            assert_eq!(gate(true, &phi, &phi), [zero; 3]);
+            assert!(!(phi + phi).is_zero());
+        }
+    }
+
+    /// Recorded for the audit: evaluating at a mask. `garble` draws δ, the
+    /// input labels, then the masks, so a clone of its rng replays them (the
+    /// last check fails for any other points). At minus the mask of a 1 bit
+    /// and at the mask of a 0 bit the output is right. At the mask of a 1 bit
+    /// the gate's (0, 0, 0) reads as the identity and the output is r·π less
+    /// 2^(i+1)·π: for an input chosen independently of the masks an event of
+    /// probability about 2^-380 a bit, the same on BN254.
+    #[test]
+    fn evaluating_at_a_mask() {
+        let rng = &mut ChaCha20Rng::seed_from_u64(28);
+        let r = Fr::rand(rng);
+        let mut replay = rng.clone();
+        let (gc, ek) = garble(r, rng);
+        let _: Label = replay.gen();
+        for _ in 0..circuit().inputs {
+            let _: Label = replay.gen();
+        }
+        let rho = masks(&mut replay);
+        let bits = scalar_bits(r);
+        let eval = |p: &G1Affine| {
+            let x = input(p);
+            evaluate(&gc, &x, &ek.encode(&x))
+        };
+        let one = (0..SCALARS).find(|i| bits[*i]).unwrap();
+        let zero = (0..SCALARS).find(|i| !bits[*i]).unwrap();
+        assert!(!rho[one].is_in_correct_subgroup_assuming_on_curve());
+
+        let pi = -rho[one];
+        assert_eq!(eval(&pi), g1_part(&pi) * r);
+        let pi = rho[zero];
+        assert_eq!(eval(&pi), g1_part(&pi) * r);
+
+        let pi = rho[one];
+        let out = eval(&pi);
+        let model = (0..SCALARS).rev().fold(G1Projective::zero(), |acc, j| {
+            let q = match (j == one, bits[j]) {
+                (true, _) => G1Projective::zero(),
+                (false, true) => rho[j] + pi,
+                (false, false) => rho[j].into_group(),
+            };
+            acc.double() + q
+        });
+        assert_eq!(out, model);
+        let right = g1_part(&pi) * r;
+        assert_ne!(out, right);
+        let missing = (0..=one).fold(pi.into_group(), |acc, _| acc.double());
+        assert_eq!(out + missing, right);
+    }
 }
