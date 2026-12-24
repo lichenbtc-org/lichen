@@ -7,18 +7,23 @@
 //! the script does.
 
 use lichen_babe::graph::{link_args, link_leaf, Front, FrontLink, Graph, Payout, Pi1, Tail, Windows};
-use lichen_babe::reveal::{check_presigs, complete, extract, extract_wots, points, read_wots, reveal_args, reveal_args_wots, wots_digits, AdaptorKeys, LamportKey, WotsKey};
+use lichen_babe::reveal::{check_presigs, complete, extract, extract_wots, points, read_wots, reveal_args, reveal_args_wots, wots_digits, wots_reveal_verify, AdaptorKeys, LamportKey, WotsKey};
 use lichen_babe::setup::{Secret, VALUES};
 use lichen_babe::vsss::{deal, Dealer};
 use lichen_babe::Suite;
 use lichen_btc::adaptor::AdaptorSig;
-use lichen_btc::bitcoin::{Amount, Transaction, TxOut};
+use lichen_btc::bitcoin::script::Builder;
+use lichen_btc::bitcoin::{absolute, Amount, Sequence, Transaction, TxOut};
 use lichen_btc::hash160;
 use lichen_btc::keys::Seed;
 use lichen_btc::regtest::Regtest;
 use lichen_btc::secp256k1::schnorr;
+use lichen_btc::sighash::tapscript_sighash;
+use lichen_btc::taptree::{Leaf, TapTree};
+use lichen_btc::tx::{build_tx, Timelock};
+use lichen_btc::witness::WitnessStack;
 use lichen_contract::{ContractParams, Core, PartyKeys, PartyPubKeys, Presign, Role, Terms};
-use lichen_wots::{WotsSecret, WotsSig};
+use lichen_wots::{WotsPublic, WotsSecret, WotsSig};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
@@ -387,4 +392,264 @@ fn winternitz_against_lamport(suite: Suite) {
     println!("challenge sigops budget: {} used of {}", 50 * (suite.digits() + 2), 50 + witness);
     assert!(50 * (suite.digits() + 2) <= 50 + witness);
     assert!(a_w < a && c_w < c);
+}
+
+/// π1's key's own secret half: it signs any message of the key's size, its
+/// padding included.
+fn wots_secret(suite: Suite) -> WotsSecret {
+    WotsSecret::from_entropy(suite.wots_params(), hub_seed().derive_bytes("babe/wots/pi1")[..32].try_into().unwrap())
+}
+
+/// `challenge_assert`'s reveal leaf alone, in a tree of its own, completed
+/// for the dispute's digits.
+struct RevealAlone {
+    tree: TapTree,
+    tx: Transaction,
+    completions: Vec<Vec<u8>>,
+}
+
+impl RevealAlone {
+    fn new(rt: &Regtest, d: &Dispute, pk: &WotsPublic) -> RevealAlone {
+        let akeys = AdaptorKeys::new(&hub_seed(), d.digits.len());
+        let leaf = wots_reveal_verify(Builder::new(), pk, &akeys.public()).push_int(1).into_script();
+        let tree = TapTree::new(vec![Leaf::new("reveal", leaf.clone(), Timelock::NONE)]).unwrap();
+        let (funded, prevout) = rt.fund(&tree.script_pubkey(), Amount::from_sat(1_000_000)).unwrap();
+        let out = TxOut { value: Amount::from_sat(950_000), script_pubkey: tree.script_pubkey() };
+        let tx = build_tx(&[(funded, Sequence::MAX)], vec![out], absolute::LockTime::ZERO);
+        let msg = tapscript_sighash(&tx, 0, std::slice::from_ref(&prevout), &leaf).unwrap();
+        let (dealer, dealing) = deal(d.digits.len(), 2, &mut ChaCha20Rng::seed_from_u64(8));
+        let presigs = akeys.presign(&msg, &points(&dealing));
+        let secrets: Vec<Secret> = d.digits.iter().enumerate().map(|(d, v)| dealer.reveal(d, *v)).collect();
+        let completions = complete(&presigs, &d.digits, &secrets).iter().map(|s| s.as_ref().to_vec()).collect();
+        RevealAlone { tree, tx, completions }
+    }
+
+    /// The spend copying `sig` (consumption order).
+    fn spend(&self, sig: &[Vec<u8>]) -> Transaction {
+        let mut w = WitnessStack::new();
+        w.extend(sig.iter().cloned().chain(self.completions.iter().cloned()));
+        let mut tx = self.tx.clone();
+        tx.input[0].witness = w.build(&self.tree.leaf("reveal").unwrap().script, &self.tree.control_block("reveal").unwrap());
+        tx
+    }
+}
+
+/// Nibble 190's two low bits and nibble 191's four, each set in a message
+/// the key itself signed: `assert`, the native reader and the reveal leaf,
+/// spent on its own, all refuse it.
+#[test]
+fn a_padding_bit_is_refused_by_assert_the_reader_and_the_reveal_leaf_on_bls12_381() {
+    let suite = Suite::Bls12_381;
+    let rt = Regtest::start_standard().unwrap();
+    let wots = WotsKey::new(suite, &hub_seed());
+    let pk = wots.public();
+    let d = Dispute::new(&rt, Pi1::Wots(pk.clone()));
+    let secret = wots_secret(suite);
+    assert_eq!(secret.public(), pk);
+    let honest = read_wots(&pk, &wots.sign(&d.digits)).unwrap();
+    let reveal = RevealAlone::new(&rt, &d, &pk);
+    rt.test_accept(&reveal.spend(&honest.consumption_order())).unwrap();
+
+    for flip in [0x01, 0x02, 0x04, 0x08, 0x10, 0x20] {
+        let mut padded = honest.message();
+        *padded.last_mut().unwrap() ^= flip;
+        let sig = secret.sign(&padded).unwrap();
+        assert!(pk.verify(&sig).is_ok(), "signed correctly");
+        assert_eq!(wots_digits(&sig), d.digits, "π1's digits untouched");
+        let wire = sig.consumption_order();
+
+        let assert_tx = d.tx("assert", Graph::assert_wire_wots(&wire));
+        let policy = rt.test_accept(&assert_tx).unwrap_err();
+        assert!(policy.contains("NUMEQUALVERIFY"), "{flip:#x}: {policy}");
+        let consensus = rt.mine_with_check(&assert_tx).unwrap_err();
+        assert!(consensus.contains("NUMEQUALVERIFY"), "{flip:#x}: {consensus}");
+        assert!(read_wots(&pk, &wire).is_none(), "{flip:#x}");
+        assert_eq!(d.g.tail.pi1.read(&wire), None, "{flip:#x}");
+        let challenge = reveal.spend(&wire);
+        let policy = rt.test_accept(&challenge).unwrap_err();
+        assert!(policy.contains("NUMEQUALVERIFY"), "{flip:#x}: {policy}");
+        let consensus = rt.mine_with_check(&challenge).unwrap_err();
+        assert!(consensus.contains("NUMEQUALVERIFY"), "{flip:#x}: {consensus}");
+    }
+}
+
+/// BN254's padding nibble is checked nowhere: each of its bits set, `assert`,
+/// the native reader and the reveal leaf all take the signature, and read the
+/// same digits from it.
+#[test]
+fn a_padding_bit_is_taken_by_assert_the_reader_and_the_reveal_leaf_on_bn254() {
+    let suite = Suite::Bn254;
+    let rt = Regtest::start_standard().unwrap();
+    let wots = WotsKey::new(suite, &hub_seed());
+    let pk = wots.public();
+    let d = Dispute::new(&rt, Pi1::Wots(pk.clone()));
+    let secret = wots_secret(suite);
+    assert_eq!(secret.public(), pk);
+    let honest = read_wots(&pk, &wots.sign(&d.digits)).unwrap();
+    let reveal = RevealAlone::new(&rt, &d, &pk);
+
+    let padded = |flip: u8| {
+        let mut msg = honest.message();
+        *msg.last_mut().unwrap() ^= flip;
+        secret.sign(&msg).unwrap().consumption_order()
+    };
+    for flip in [0x01, 0x02, 0x04, 0x08, 0x0f] {
+        let wire = padded(flip);
+        rt.test_accept(&d.tx("assert", Graph::assert_wire_wots(&wire))).unwrap();
+        let read = read_wots(&pk, &wire).unwrap();
+        assert_eq!(read.consumption_order(), wire);
+        assert_eq!(d.g.tail.pi1.read(&wire), Some(d.digits.clone()), "{flip:#x}");
+        rt.test_accept(&reveal.spend(&wire)).unwrap();
+    }
+
+    // and through the graph, mined: the hub reads the secrets of those digits
+    let assert_tx = d.tx("assert", Graph::assert_wire_wots(&padded(0x0f)));
+    let (id, _) = rt.send_and_confirm(&assert_tx).unwrap();
+    let read = read_wots(&pk, &link_args(&rt.get_tx(&id).unwrap())).unwrap();
+    let challenge_tx = d.challenge_tx(&read, &d.digits);
+    let (id, _) = rt.send_and_confirm(&challenge_tx).unwrap();
+    let (got, secrets) = d.extracted(&wots, &rt.get_tx(&id).unwrap());
+    assert_eq!((got, secrets), (d.digits.clone(), d.secrets()));
+}
+
+/// π1s whose last digit takes each value (on BLS12-381 the one alone in its
+/// nibble), the others random; two wholly random; all 0 and all 3.
+fn last_digit_vectors(suite: Suite) -> Vec<Vec<u8>> {
+    let rng = &mut ChaCha20Rng::seed_from_u64(9);
+    let n = suite.digits();
+    let mut random = || (0..n).map(|_| (rng.next_u32() % 4) as u8).collect::<Vec<u8>>();
+    let mut vectors: Vec<Vec<u8>> = (0..4)
+        .map(|v| {
+            let mut digits = random();
+            digits[n - 1] = v;
+            digits
+        })
+        .collect();
+    vectors.extend([random(), random(), vec![0; n], vec![3; n]]);
+    vectors
+}
+
+fn every_value_of_the_last_digit_is_read_and_revealed_under_winternitz(suite: Suite) {
+    let rt = Regtest::start_standard().unwrap();
+    let wots = WotsKey::new(suite, &hub_seed());
+    let pk = wots.public();
+    for digits in last_digit_vectors(suite) {
+        let mut d = Dispute::new(&rt, Pi1::Wots(pk.clone()));
+        d.digits = digits;
+        let (id, _) = rt.send_and_confirm(&d.assert_tx(&wots)).unwrap();
+        let args = link_args(&rt.get_tx(&id).unwrap());
+        let read = read_wots(&pk, &args).unwrap();
+        assert_eq!(wots_digits(&read), d.digits);
+        assert_eq!(d.g.tail.pi1.read(&args), Some(d.digits.clone()));
+
+        let (id, _) = rt.send_and_confirm(&d.challenge_tx(&read, &wots_digits(&read))).unwrap();
+        let (got, secrets) = d.extracted(&wots, &rt.get_tx(&id).unwrap());
+        assert_eq!((got, secrets), (d.digits.clone(), d.secrets()));
+    }
+}
+
+#[test]
+fn every_value_of_the_last_digit_is_read_and_revealed_under_winternitz_on_bn254() {
+    every_value_of_the_last_digit_is_read_and_revealed_under_winternitz(Suite::Bn254);
+}
+
+#[test]
+fn every_value_of_the_last_digit_is_read_and_revealed_under_winternitz_on_bls12_381() {
+    every_value_of_the_last_digit_is_read_and_revealed_under_winternitz(Suite::Bls12_381);
+}
+
+fn every_value_of_the_last_digit_is_read_and_revealed_under_lamport(suite: Suite) {
+    let rt = Regtest::start_standard().unwrap();
+    let key = LamportKey::new(&hub_seed(), suite.digits());
+    let lpub = key.public();
+    for digits in last_digit_vectors(suite) {
+        let mut d = Dispute::new(&rt, Pi1::Lamport(lpub.clone()));
+        d.digits = digits;
+        let (id, _) = rt.send_and_confirm(&d.tx("assert", Graph::assert_wire(&key.sign(&d.digits)))).unwrap();
+        let args = link_args(&rt.get_tx(&id).unwrap());
+        let read = d.g.tail.pi1.read(&args).unwrap();
+        assert_eq!(read, d.digits);
+        let preimages: Vec<[u8; 20]> = args.iter().map(|p| p[..].try_into().unwrap()).collect();
+
+        let challenge_tx = d.tx("challenge_assert", Graph::challenge_wire(reveal_args(&preimages, &d.completions(&read))));
+        let (id, _) = rt.send_and_confirm(&challenge_tx).unwrap();
+        let (got, secrets) = extract(&lpub, &d.presigs, &link_args(&rt.get_tx(&id).unwrap())).unwrap();
+        assert_eq!((got, secrets), (d.digits.clone(), d.secrets()));
+    }
+}
+
+#[test]
+fn every_value_of_the_last_digit_is_read_and_revealed_under_lamport_on_bn254() {
+    every_value_of_the_last_digit_is_read_and_revealed_under_lamport(Suite::Bn254);
+}
+
+#[test]
+fn every_value_of_the_last_digit_is_read_and_revealed_under_lamport_on_bls12_381() {
+    every_value_of_the_last_digit_is_read_and_revealed_under_lamport(Suite::Bls12_381);
+}
+
+/// One digit element of `assert`'s signature written otherwise, one at a
+/// time: what policy and consensus say of it. The native reader reads the
+/// signature exactly when consensus takes it, as the digits signed, and the
+/// challenge built from that reading is mined.
+fn each_encoding_of_a_digit_is_read_exactly_when_consensus_takes_it(suite: Suite) {
+    // (the element signed, what replaces it, standard, valid)
+    let cases: [(&[u8], &[u8], bool, bool); 11] = [
+        (&[], &[0x80], false, true),
+        (&[], &[0x00], false, true),
+        (&[1], &[0x01, 0x00], false, true),
+        (&[2], &[0x02, 0x00, 0x00, 0x00], false, true),
+        (&[], &[0x00, 0x00, 0x00, 0x00, 0x00], false, false),
+        (&[3], &[0x03, 0x00, 0x00, 0x00, 0x00], false, false),
+        (&[1], &[0x81], false, false),
+        (&[15], &[0x10], true, true),
+        (&[15], &[0xff, 0xff, 0xff, 0x7f], true, true),
+        (&[15], &[0x10, 0x00, 0x00, 0x00, 0x00], false, false),
+        (&[3], &[0x10], false, false),
+    ];
+    let rt = Regtest::start_standard().unwrap();
+    let wots = WotsKey::new(suite, &hub_seed());
+    let pk = wots.public();
+    for (signed, encoding, standard, valid) in cases {
+        let d = Dispute::new(&rt, Pi1::Wots(pk.clone()));
+        let mut sig = wots.sign(&d.digits);
+        // a message digit's element, past the checksum's
+        let first = 2 * pk.params.checksum_digits as usize;
+        let at = (first..sig.len()).step_by(2).find(|i| sig[*i] == signed).unwrap();
+        sig[at] = encoding.to_vec();
+        let tx = d.tx("assert", Graph::assert_wire_wots(&sig));
+
+        let policy = rt.test_accept(&tx);
+        assert_eq!(policy.is_ok(), standard, "{encoding:?} for {signed:?}: policy {policy:?}");
+        let consensus = rt.mine_with_check(&tx);
+        println!("{suite:?} {signed:?} as {encoding:02x?}: policy {policy:?}, consensus {consensus:?}");
+        assert_eq!(consensus.is_ok(), valid, "{encoding:?} for {signed:?}: consensus {consensus:?}");
+        assert!(policy.err().is_none_or(|e| e.starts_with("mempool-script-verify-flag-failed")));
+        assert!(consensus.err().is_none_or(|e| e.contains("block-script-verify-flag-failed")));
+
+        if !valid {
+            assert!(read_wots(&pk, &link_args(&tx)).is_none(), "{encoding:?}");
+            assert_eq!(d.g.tail.pi1.read(&link_args(&tx)), None, "{encoding:?}");
+            continue;
+        }
+        let args = link_args(&rt.get_tx(&tx.compute_txid()).unwrap());
+        assert_eq!(args, sig, "mined as written");
+        let read = read_wots(&pk, &args).unwrap();
+        assert_eq!(wots_digits(&read), d.digits, "{encoding:?}");
+        assert_eq!(d.g.tail.pi1.read(&args), Some(d.digits.clone()), "{encoding:?}");
+        let challenge_tx = d.challenge_tx(&read, &wots_digits(&read));
+        let (id, _) = rt.send_and_confirm(&challenge_tx).unwrap();
+        let (got, secrets) = d.extracted(&wots, &rt.get_tx(&id).unwrap());
+        assert_eq!((got, secrets), (d.digits.clone(), d.secrets()), "{encoding:?}");
+    }
+}
+
+#[test]
+fn each_encoding_of_a_digit_is_read_exactly_when_consensus_takes_it_on_bn254() {
+    each_encoding_of_a_digit_is_read_exactly_when_consensus_takes_it(Suite::Bn254);
+}
+
+#[test]
+fn each_encoding_of_a_digit_is_read_exactly_when_consensus_takes_it_on_bls12_381() {
+    each_encoding_of_a_digit_is_read_exactly_when_consensus_takes_it(Suite::Bls12_381);
 }
