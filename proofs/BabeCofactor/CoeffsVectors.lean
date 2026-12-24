@@ -10,6 +10,17 @@ the garbling code's `coeffs`.
 
 namespace BabeCofactor
 
+/-- The entries of `coeffs` are the same integer polynomials over every ring: the matrix commutes
+with ring homomorphisms. -/
+theorem coeffs_map {R S : Type*} [CommRing R] [CommRing S] (f : R →+* S) (b x₁ y₁ : R) (j : Fin 3)
+    (k : Fin 6) : coeffs (f b) (f x₁) (f y₁) j k = f (coeffs b x₁ y₁ j k) := by
+  fin_cases j <;> fin_cases k <;> simp [coeffs, map_ofNat]
+
+/-- The same for `coeffs₀`. -/
+theorem coeffs₀_map {R S : Type*} [CommRing R] [CommRing S] (f : R →+* S) (x₁ y₁ : R) (j : Fin 3)
+    (k : Fin 6) : coeffs₀ (f x₁) (f y₁) j k = f (coeffs₀ x₁ y₁ j k) := by
+  fin_cases j <;> fin_cases k <;> simp [coeffs₀]
+
 /-- The matrix entries, row by row. -/
 def flatten (C : Fin 3 → Fin 6 → ℤ) : List ℤ :=
   (List.finRange 3).flatMap fun j => (List.finRange 6).map fun k => C j k

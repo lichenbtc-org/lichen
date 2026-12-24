@@ -119,6 +119,14 @@ namespace BabeCofactor
 #guard_msgs in
 #print axioms nonsingular_of_equation
 
+/-- info: 'BabeCofactor.coeffs_map' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms coeffs_map
+
+/-- info: 'BabeCofactor.coeffs₀_map' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms coeffs₀_map
+
 /-- info: 'BabeCofactor.coeffsVectors_spec' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms coeffsVectors_spec
