@@ -649,4 +649,37 @@ mod tests {
         let missing = (0..=one).fold(pi.into_group(), |acc, _| acc.double());
         assert_eq!(out + missing, right);
     }
+
+    /// The matrix of the Lean proof is the matrix of `coeffs`. The rows of
+    /// proofs/BabeCofactor/CoeffsVectors.lean, which Lean proves to be the
+    /// entries of its `coeffs 4 x₁ y₁` and `coeffs₀ x₁ y₁` at integer points,
+    /// are the entries of `coeffs` at the same points. An entry is a
+    /// polynomial of degree at most 2 in each of x₁ and y₁ on both sides (on
+    /// this side by reading `coeffs`, which the test does not check), so
+    /// agreeing on {0, 1, 2, 3}² is agreeing everywhere. What applies the
+    /// matrix, `garble` and `evaluate`, is not covered here.
+    #[test]
+    fn the_matrix_is_the_one_proved_in_lean() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../proofs/BabeCofactor/CoeffsVectors.lean");
+        let text = std::fs::read_to_string(path).unwrap();
+        let fq = |s: &str| {
+            let v: i64 = s.parse().unwrap();
+            let a = Fq::from(v.unsigned_abs());
+            if v < 0 { -a } else { a }
+        };
+        let is_row = |l: &&str| l.strip_prefix("  (").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        let mut seen = Vec::new();
+        for line in text.lines().filter(is_row) {
+            let row = line.trim_start_matches("  (").trim_end_matches(',').trim_end_matches("])");
+            let (head, entries) = row.split_once(", [").unwrap();
+            let head: Vec<u64> = head.split(", ").map(|s| s.parse().unwrap()).collect();
+            let [delta, x, y] = head[..] else { panic!("{line}") };
+            let entries: Vec<Fq> = entries.split(", ").map(fq).collect();
+            let phi = G1Affine::new_unchecked(Fq::from(x), Fq::from(y));
+            assert_eq!(coeffs(delta == 1, &phi).concat(), entries, "{line}");
+            seen.push((delta, x, y));
+        }
+        let grid = |delta: u64, n: u64| (0..n).flat_map(move |x| (0..n).map(move |y| (delta, x, y)));
+        assert_eq!(seen, grid(1, 4).chain(grid(0, 2)).collect::<Vec<_>>());
+    }
 }
