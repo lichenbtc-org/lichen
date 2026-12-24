@@ -9,7 +9,11 @@ hub's routes in `crates/hub/src/lib.rs:411`, handlers in `lib.rs` and
 (`WalletL2`, `HubL2`), marked **[L2]** below.
 
 Sizes are for N = 78, M = 10 (every network but regtest, which keeps 2 of
-4); π1 is 254 two-bit digits, each with 4 values.
+4), on BN254 / BLS12-381 where the curves differ: π1 is 254 / 381
+two-bit digits, each with 4 values. A contract's curve is its statement's
+(`Statement::suite`): `hub-proves`, `hub-proves-sp1/SETUP` and
+`hub-proves-mock` are on BN254, and `hub-proves-mock-bls12-381`, a mock,
+is so far the only one on BLS12-381.
 
 ## The whole exchange
 
@@ -31,7 +35,7 @@ sequenceDiagram
     A->>H: POST /hp/commit (her dispute keys, N commitments, dealing)
     H-->>A: HpKept (the M kept)
     loop M times
-        A->>H: POST /hp/instance/cid/i (instance bytes, tens of MB)
+        A->>H: POST /hp/instance/cid/i (instance bytes, 25 MB on BN254, 66 MB on BLS12-381)
         H-->>A: (kept: i)
     end
     rect rgb(255, 235, 235)
@@ -95,7 +99,7 @@ alone after `timeout` (her refund). The wallet waits for it to confirm.
 outpoint), `unit`, and **[L2]** `l2`, the statement's terms she asks
 (`WalletL2::setup_terms`; Lexit: the deployment, a checkpoint, `from`,
 `drift`), and `wots` (a wallet sets it, written only when true: it takes a
-Winternitz key for π1, 131 chains, in place of the Lamport one).
+Winternitz key for π1, 131 / 195 chains, in place of the Lamport one).
 
 **Hub checks** a deposit was asked for `cid`, the coin is to its address,
 confirmed, unspent and not near its refund; **[L2]** checks and completes
@@ -106,9 +110,9 @@ the terms (`HubL2::setup_terms`, "the hub's own added").
 | field | what | size |
 |---|---|---|
 | `n`, `m` | the cut-and-choose: 78 instances, 10 kept | |
-| `lamport` | the hub's one-time Lamport key for π1: 4 hashes a digit (empty when `wots` is) | 254 × 4 × 20 B ≈ 20 KB |
-| `wots` | the Winternitz key for π1, in place of `lamport`, if she asked (absent from a hub that predates it and from every record before) | 131 × 20 B ≈ 2.6 KB |
-| `adaptor` | the hub's one-time adaptor keys: one a digit and value | 254 × 4 × 32 B ≈ 33 KB |
+| `lamport` | the hub's one-time Lamport key for π1: 4 hashes a digit (empty when `wots` is) | 254 / 381 × 4 × 20 B ≈ 20 / 30 KB |
+| `wots` | the Winternitz key for π1, in place of `lamport`, if she asked (absent from a hub that predates it and from every record before) | 131 / 195 × 20 B ≈ 2.6 / 3.9 KB |
+| `adaptor` | the hub's one-time adaptor keys: one a digit and value | 254 / 381 × 4 × 32 B ≈ 33 / 49 KB |
 | `l2` | the statement's terms, as fixed | |
 
 The hub **stores** this (`hp/<cid>.json`) and answers the same again.
@@ -129,7 +133,7 @@ of Liquid's tip).
 - `hp_seed` = contract seed under `/hp`, hashed with the journal
   (`Garbler::new`), so another journal gives other secrets.
 - **The dealing:** from `hp_seed`'s `"dealing"`, one polynomial `f_{j,β}`
-  of degree N − M = 68 for each digit `j` and value `β` (1,016 of them).
+  of degree N − M = 68 for each digit `j` and value `β` (1,016 / 1,524 of them).
   `f(0)` is the secret a challenge reveals; `f(i)` instance `i`'s share.
 - **The instances:** instance `i`'s seed is `hp_seed`'s `"instance/i"`. It
   gives the witness encryption's `r`, `msg` (the hashlock preimage of
@@ -146,7 +150,7 @@ of Liquid's tip).
 | `cid` | | |
 | `keys` | **[L2]** her dispute keys (so the journal) | |
 | `commitments` | each instance's hash, hex | 78 × 32 B |
-| `dealing` | Feldman commitments to every coefficient: `a_t·G` | 254 × 4 × 69 × 33 B ≈ 2.3 MB (4.6 MB hex) |
+| `dealing` | Feldman commitments to every coefficient: `a_t·G` | 254 / 381 × 4 × 69 × 33 B ≈ 2.3 / 3.5 MB (4.6 / 6.9 MB hex) |
 
 **Hub checks** N commitments, **[L2]** the keys (`check_keys`), the
 dealing's encoding. If a commitment is stored already, it must be the same,
@@ -159,8 +163,8 @@ random**, stores the commitment and the choice.
 
 ### 6. `POST /hp/instance/<cid>/<i>`, once per kept instance
 
-**Alice → hub:** the instance's bytes (tens of MB each; a few hundred MB in
-all). This is the slow step.
+**Alice → hub:** the instance's bytes (25,024,328 / 65,644,360 B each; about
+250 / 656 MB in all). This is the slow step.
 
 **Hub checks** `i` is kept, the bytes parse as an instance of the circuit's
 shape (`has_shape`), and hash to the commitment; it stores the file
@@ -182,7 +186,7 @@ with Alice.
 | `deposit`, `liquidity`, `fee`, `reserve` | D, L, the hub's fee, her reserve `r_A` |
 | `cid`, `deposit_coin` | the contract, her deposit (outpoint and output) |
 | `fee_spk` | where the funding pays her fee budget |
-| **`hp_opened`** | **for each of the N − M instances not kept: its number, seed and shares** (68 × 32.5 KB ≈ 2.2 MB; 4.4 MB hex) |
+| **`hp_opened`** | **for each of the N − M instances not kept: its number, seed and shares** (68 × 32.5 / 48.8 KB ≈ 2.2 / 3.3 MB; 4.4 / 6.6 MB hex) |
 
 **This is the only message that carries seeds.**
 
@@ -218,7 +222,7 @@ It holds the offer **in memory** as pending.
 | `cid`, `t_close`, `reserve_hub` | |
 | `hub` | its contract public keys |
 | `hp_windows` | BABE's windows: Δ2 for her challenge, Δ1 for the hub's answer |
-| `hp_presigs` | its adaptor pre-signatures on `challenge_assert` (1,016 × 97 B ≈ 99 KB) |
+| `hp_presigs` | its adaptor pre-signatures on `challenge_assert` (1,016 / 1,524 × 97 B ≈ 99 / 148 KB) |
 | `l2` | **[L2]** its keys for the front |
 | `funding`, `hub_coins` | the funding transaction, its own inputs' prevouts |
 | `hub_sigs` | its signatures on the pre-signed set, but those it withholds (`wrongly_challenged`, its own to post) |

@@ -22,10 +22,16 @@ fetches at the commit `Cargo.lock` pins. The design is
 | `contract` | the contract on Bitcoin: the parties' keys (`keys`), the terms and leaves (`leaves`), the cooperative and pre-signed transactions: the fold, on the contract output's key path (both parties' MuSig2 key), the default, the payout of the value Alice signed or, where the hub proves, of the one it signed (`pay_reduced`), in outputs of `2^i` units and one of the rest `R` that makes the contract any size (`Terms::payout`, read by `payout`), and each party's outputs of it (`owned`) (`graph`) |
 | `payout` | what a word signed on a payout means, `no_std` and of no dependencies, so an L2's statement guest reads it as the contract builds the payout: a `Word`, not an amount; the amount it counts, refused if it sets a bit beyond the outputs (`Payout::amount`), or counted as a number (`Payout::count`, for a word only weighed against what it would be paid at most); the word of an amount (`Payout::word`) |
 | `chain` | a party's view of Bitcoin: its own bitcoind over RPC, with a wallet (the hub's), or an Esplora server (a user's: no node, no wallet) |
-| `babe` | BABE: the witness encryption for Groth16 (`we`), the garbled circuit (`garble`, `gadget`, `circuit`, `field`), the cut-and-choose setup over verifiable secret sharing (`setup`, `vsss`; both sides of it for a contract, Alice's `Garbler` and the hub's `choose`, `check` and `answer`, in `opening`), the reveal by adaptor signatures (`reveal`); a contract's dispute graph, an L2's front then BABE's tail (`graph`); the statement (`statement`: a RISC Zero receipt's Groth16 form (`risc0`), an SP1 proof's under SP1's public key (`sp1`), or a mock for tests) |
+| `babe` | BABE, on BN254 or BLS12-381 (`Suite`): the witness encryption for Groth16 and the garbled circuit, a private backend each (`bn254`, `bls12_381`: `we`, `garble`, `gadget`, `field`) over one gate representation (`circuit`), the cut-and-choose setup over verifiable secret sharing (`setup`, `vsss`; both sides of it for a contract, Alice's `Garbler` and the hub's `choose`, `check` and `answer`, in `opening`), the reveal by adaptor signatures (`reveal`); a contract's dispute graph, an L2's front then BABE's tail (`graph`); the statement (`statement`: a RISC Zero receipt's Groth16 form (`risc0`), an SP1 proof's under SP1's public key or a contract's own (`sp1`), or a mock for tests) |
 | `proto` | what the wallet and the hub exchange to open a contract, and the record each keeps of it; the dispute's setup exchange (`hp`, the cut-and-choose's shared parts in `setup`); the contract's graph (`Built`); the L2's hook into the contract (`Layer`) |
 | `hub` | the hub's library: opens contracts, pays withdrawals (the fold), defaults contracts at `T_close`, plays every dispute's tail; its HTTP API (`GET /info`, the opening, `/withdraw`), with the L2's routes beside them; the L2's hooks (`l2`: `HubL2`, `Ctx`) |
 | `wallet` | the wallet's library: a key and its contracts with the hub (the opening, the cooperative withdrawal, the exit), the dispute's engine (`engine`), the L2's hooks (`l2`: `WalletL2`) |
+
+On BLS12-381, G1 has a cofactor and the gates check no subgroup: the
+scalar `r` is garbled as the 319-bit integer `h_eff·s` (`s = r/h_eff`)
+and the masks are sampled from the whole curve, so the circuit gives `r`
+times the G1 part of the posted π1, and natively a posted point is read
+as that G1 part.
 
 ## A contract
 
@@ -87,8 +93,10 @@ guest of the L2's, whose image id is in the contract, or an SP1 program,
 whose verifying key hash is (`hub-proves-sp1/` and the digest of the
 SP1 setup it verifies under, `lichen_babe::sp1::setup_digest`); lichen
 checks its Groth16 wrap (`lichen_babe::statement::Kind::Risc0`,
-`Kind::Sp1`). A build of another SP1 setup (another release's key or
-recursion root) refuses the contracts of the earlier one, the hub's
+`Kind::Sp1`). Both are on BN254: a contract's curve is its statement's
+(`Statement::suite`), and the only statement on BLS12-381 so far is the
+mock, `hub-proves-mock-bls12-381`. A build of another SP1 setup (another
+release's key or recursion root) refuses the contracts of the earlier one, the hub's
 dispute and the wallet's exit alike: a hub upgrading SP1 keeps a build
 of the earlier setup running until its contracts close.
 

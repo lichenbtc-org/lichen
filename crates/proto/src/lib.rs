@@ -108,7 +108,8 @@ pub fn deposit_timeout(net: Net) -> u16 {
 /// the budget covers the terminal transactions she posts
 /// ([`Built::terminal_need`]; the wallet checks it at opening). Above the
 /// floor, each of her links' children pays about `vsize · (feerate − 1)`
-/// too (her `challenge_assert` is about 21 kvB).
+/// too (her `challenge_assert` is about 21 kvB on BN254 and 31 on
+/// BLS12-381 under a Lamport π1, 17 and 25 under a Winternitz one).
 pub fn fee_budget(net: Net) -> Amount {
     match net {
         Net::Mutinynet | Net::Signet => Amount::from_sat(30_000),

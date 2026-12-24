@@ -262,8 +262,8 @@ impl<L: HubL2> Inner<L> {
     }
 
     /// The proof of the hub's statement for contract `cid` (RISC Zero's or
-    /// SP1's, wrapped in Groth16: the prover writes its 256-byte seal), once
-    /// proved, from `input`: the prover
+    /// SP1's, wrapped in Groth16: the prover writes its seal, 256 bytes on
+    /// BN254 and 384 on BLS12-381), once proved, from `input`: the prover
     /// ([`Config::prover`]; LICHEN_HP_PROVER names another) runs in the
     /// background, one a contract, its files in `hp/<cid>/`. None while it
     /// proves; a failed prover is run again.
