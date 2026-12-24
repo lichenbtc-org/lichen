@@ -1,3 +1,5 @@
+import BabeCofactor.Masks
+
 /-!
 # The cofactor lemmas of the BABE garbled circuit on BLS12-381
 
