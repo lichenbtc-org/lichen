@@ -217,10 +217,52 @@ impl<L: HubL2> Inner<L> {
 
 #[cfg(test)]
 mod tests {
-    use lichen_babe::opening::Garbler;
+    use lichen_babe::opening::{self, Garbler};
     use lichen_babe::statement::Kind;
+    use lichen_babe::vsss::{deal, Dealing};
+    use lichen_contract::{PartyKeys, Role};
+    use lichen_proto::setup::dealing_to_hex;
+    use lichen_proto::HpRequest;
 
     use super::*;
+
+    /// The wallet's two large JSON requests, their values dummies of the
+    /// encodings' sizes (the L2's `keys`, its own to size, left null).
+    fn the_opening_requests_pass_the_body_limit(suite: Suite, dealing_bytes: usize, opened_bytes: usize) {
+        let (n, m) = cut_and_choose(lichen_chain::Net::Mutinynet);
+        assert_eq!((n, m), (78, 10));
+        let degree = (n - m) as usize;
+        let (_, one) = deal(1, degree, &mut ChaCha20Rng::from_seed([7; 32]));
+        let dealing = dealing_to_hex(&Dealing { commitments: vec![one.commitments[0].clone(); suite.digits()] });
+        assert_eq!(dealing.len(), 2 * dealing_bytes);
+        dealing_from_hex(suite, &dealing, degree).unwrap();
+        let commit = HpCommit { cid: u32::MAX, keys: serde_json::Value::Null, commitments: vec![hex::encode([0xff; 32]); n as usize], dealing };
+
+        let hp_opened: Vec<Opened> = (m + 1..=n).map(|i| Opened::of(&opening::Opened { i, seed: [0xff; 32], shares: vec![[[0xff; 32]; VALUES]; suite.digits()] })).collect();
+        assert_eq!(hp_opened.len(), degree);
+        assert!(hp_opened.iter().all(|o| o.shares.len() == 2 * opened_bytes));
+        let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51; 34]);
+        let mut alice = PartyKeys::from_seed(Role::User, Seed::from_label("alice")).public();
+        alice.payout_spk = spk.clone();
+        let most = bitcoin::Amount::MAX_MONEY.to_sat();
+        let coin = (bitcoin::OutPoint::null(), bitcoin::TxOut { value: bitcoin::Amount::MAX_MONEY, script_pubkey: spk.clone() });
+        let open = OpenRequest { alice, l2_address: [0xff; 32], deposit: most, liquidity: most, fee: most, reserve: most, dispute: HpRequest { hp_opened }, cid: u32::MAX, deposit_coin: coin, fee_spk: spk };
+
+        for (route, body) in [("/hp/commit", serde_json::to_string(&commit).unwrap()), ("/open", serde_json::to_string(&open).unwrap())] {
+            println!("{suite:?} {route}: {} B of {}, {} to spare", body.len(), crate::MAX_BODY, crate::MAX_BODY as i64 - body.len() as i64);
+            assert!(body.len() < crate::MAX_BODY, "{suite:?} {route}: {} B", body.len());
+        }
+    }
+
+    #[test]
+    fn the_opening_requests_pass_the_body_limit_on_bn254() {
+        the_opening_requests_pass_the_body_limit(Suite::Bn254, 2_313_432, 32_512);
+    }
+
+    #[test]
+    fn the_opening_requests_pass_the_body_limit_on_bls12_381() {
+        the_opening_requests_pass_the_body_limit(Suite::Bls12_381, 3_470_148, 48_768);
+    }
 
     fn an_instance_passes_the_upload_limit(suite: Suite, bytes: usize) {
         let g = Garbler::new(&Seed::from_label("alice"), 2, 1, &Kind::Mock(suite), &[7; 68]);
