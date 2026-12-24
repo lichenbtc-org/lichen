@@ -2,7 +2,7 @@
 //! docs/BABE_GADGET_PLAN.md, step 4): the witness encryption for Groth16
 //! ([`we`]) and the garbled circuit that computes its `ct_prove = r·π1`
 //! from π1's bits ([`garble`]), its Boolean part ([`gadget`]) built over
-//! BN254's base field in gates ([`field`], [`circuit`]).
+//! BLS12-381's base field in gates ([`field`], [`circuit`]).
 //!
 //! The verifier (the hub) garbles with a fresh `r` and encrypts `msg`
 //! under the contract's statement; the prover (Alice) signs π1, is given
@@ -15,9 +15,8 @@
 //! reveals it in `challenge_assert` by completing the prover's adaptor
 //! pre-signatures ([`reveal`]). Here the roles are swapped ([`graph`]):
 //! Alice garbles and the hub proves (the
-//! mock statement, [`statement`]; a RISC Zero receipt's Groth16 form,
-//! [`risc0`]; an SP1 proof's, [`sp1`]); the transactions, on `lichen_contract`, are [`graph`]'s:
-//! an L2's front, then BABE's tail.
+//! mock statement, [`statement`]); the transactions, on `lichen_contract`,
+//! are [`graph`]'s: an L2's front, then BABE's tail.
 
 pub mod circuit;
 pub mod field;
@@ -27,9 +26,7 @@ pub mod hexbytes;
 pub mod graph;
 pub mod opening;
 pub mod reveal;
-pub mod risc0;
 pub mod setup;
-pub mod sp1;
 pub mod statement;
 pub mod vsss;
 pub mod we;
@@ -41,7 +38,7 @@ mod tests {
     use crate::setup::{check_opened, choose, digits, instance, Secret, DIGITS, VALUES};
     use crate::vsss::{deal, interpolate, scalar};
     use crate::we::{decrypt, encrypt, pi1};
-    use ark_bn254::{Bn254, Fr};
+    use ark_bls12_381::{Bls12_381, Fr};
     use ark_ff::{Field, UniformRand};
     use ark_groth16::Groth16;
     use ark_relations::lc;
@@ -73,11 +70,11 @@ mod tests {
     #[test]
     fn a_valid_proof_decrypts_msg() {
         let rng = &mut StdRng::seed_from_u64(1);
-        let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(Cube { x: None, y: None }, rng).unwrap();
+        let (pk, vk) = Groth16::<Bls12_381>::circuit_specific_setup(Cube { x: None, y: None }, rng).unwrap();
         let x = Fr::from(5u64);
         let y = x * x * x;
-        let proof = Groth16::<Bn254>::prove(&pk, Cube { x: Some(x), y: Some(y) }, rng).unwrap();
-        assert!(Groth16::<Bn254>::verify(&vk, &[y], &proof).unwrap());
+        let proof = Groth16::<Bls12_381>::prove(&pk, Cube { x: Some(x), y: Some(y) }, rng).unwrap();
+        assert!(Groth16::<Bls12_381>::verify(&vk, &[y], &proof).unwrap());
 
         // the hub, at setup
         let r = Fr::rand(rng);
@@ -92,7 +89,7 @@ mod tests {
 
         // a valid proof, of another statement: no msg
         let x1 = x + Fr::from(1u64);
-        let other = Groth16::<Bn254>::prove(&pk, Cube { x: Some(x1), y: Some(x1 * x1 * x1) }, rng).unwrap();
+        let other = Groth16::<Bls12_381>::prove(&pk, Cube { x: Some(x1), y: Some(x1 * x1 * x1) }, rng).unwrap();
         let bits = input(&pi1(&other));
         let r_pi1 = evaluate(&gc, &bits, &ek.encode(&bits));
         assert_ne!(decrypt(&ct, &r_pi1, &other), msg);
@@ -110,10 +107,10 @@ mod tests {
     #[test]
     fn cut_and_choose_with_shared_secrets() {
         let rng = &mut StdRng::seed_from_u64(4);
-        let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(Cube { x: None, y: None }, rng).unwrap();
+        let (pk, vk) = Groth16::<Bls12_381>::circuit_specific_setup(Cube { x: None, y: None }, rng).unwrap();
         let x = Fr::from(3u64);
         let y = [x * x * x];
-        let proof = Groth16::<Bn254>::prove(&pk, Cube { x: Some(x), y: Some(y[0]) }, rng).unwrap();
+        let proof = Groth16::<Bls12_381>::prove(&pk, Cube { x: Some(x), y: Some(y[0]) }, rng).unwrap();
         let (n, m) = (6u64, 2u64);
 
         // the hub: the sharing, N instances, their commitments

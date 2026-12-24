@@ -1,20 +1,20 @@
-//! BN254's base field in gates: what the point check and the feature
+//! BLS12-381's base field in gates: what the point check and the feature
 //! bits need (BABE §5.6, steps 1 and 2). Numbers are bits, little-endian.
 //!
 //! Sums go through columns of bits compressed by full adders, one AND a
 //! bit removed; a product is its partial products' columns. Reduction
-//! folds the bits above 2^254 back as their residues `2^w mod p` (no AND:
+//! folds the bits above 2^381 back as their residues `2^w mod p` (no AND:
 //! a residue is a constant, its 1-bits the wire), until the value is under
-//! 2^257 < 16p, then subtracts 8p, 4p, 2p and p where they fit. Schoolbook,
+//! 2^384 < 16p, then subtracts 8p, 4p, 2p and p where they fit. Schoolbook,
 //! not Karatsuba: correct first, smaller later.
 
-use ark_bn254::Fq;
+use ark_bls12_381::Fq;
 use ark_ff::{BigInteger, Field, PrimeField};
 
 use crate::circuit::{Bit, Builder};
 
-/// The bits of an element of Fq (and of Fr): 254.
-pub const BITS: usize = 254;
+/// The bits of an element of Fq: 381.
+pub const BITS: usize = Fq::MODULUS_BIT_SIZE as usize;
 
 pub type Num = Vec<Bit>;
 

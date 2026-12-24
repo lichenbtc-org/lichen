@@ -16,7 +16,7 @@
 //! key used for nothing else.
 //!
 //! Under a Winternitz key ([`WotsKey`], [`crate::graph::Pi1::Wots`]) the
-//! hub signs the same digits as 127 four-bit ones and a checksum; the
+//! hub signs the same digits paired into four-bit ones and a checksum; the
 //! leaf ([`wots_reveal_verify`]) verifies the copied signature, checksum
 //! included, and splits each digit into the two 2-bit ones it selects keys
 //! with. `assert` is 4.3 kvB smaller and `challenge_assert` 3.7 kvB, and π1 can't be forged by
@@ -26,8 +26,8 @@
 //!
 //! Two bits a step, so that the leaf's witness fits tapscript's initial
 //! stack (1,000 elements, BIP 342): a preimage and a signature a digit,
-//! 508 for π1's 254 digits, and the leaf's own two signatures. Bit by bit
-//! it would be 1,018.
+//! 762 for π1's 381 digits, and the leaf's own two signatures. Bit by bit
+//! it would be 1,526.
 
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use lichen_btc::adaptor::{adaptor_complete, adaptor_extract, adaptor_sign, adaptor_verify, AdaptorSig};
@@ -181,20 +181,20 @@ pub fn extract(lamport: &LamportPub, presigs: &[[AdaptorSig; VALUES]], args: &[V
 
 // ----- π1 under a Winternitz key -----
 
-/// π1's 254 two-bit digits as a Winternitz message: paired into 127
-/// nibbles (`4·d[2n] + d[2n+1]`) and a nibble of 0, 64 bytes, high nibble
-/// first.
-pub const WOTS_BYTES: u32 = 64;
+/// π1's 381 two-bit digits as a Winternitz message: 190 nibbles
+/// (`4·d[2n] + d[2n+1]`), one of `4·d[380]` and one of 0, 96 bytes, high
+/// nibble first.
+pub const WOTS_BYTES: u32 = 96;
 const NIBBLES: usize = DIGITS / 2;
 
-/// The parameters of π1's Winternitz key: 128 message digits and 3 of
+/// The parameters of π1's Winternitz key: 192 message digits and 3 of
 /// checksum.
 pub fn wots_params() -> WotsParams {
     WotsParams::for_bytes(WOTS_BYTES)
 }
 
 fn nibbles_to_msg(digits: &[u8]) -> Vec<u8> {
-    let mut nib: Vec<u8> = digits.chunks(2).map(|p| 4 * p[0] + p[1]).collect();
+    let mut nib: Vec<u8> = digits.chunks(2).map(|p| 4 * p[0] + p.get(1).copied().unwrap_or(0)).collect();
     nib.push(0);
     nib.chunks(2).map(|p| (p[0] << 4) | p[1]).collect()
 }
@@ -262,12 +262,12 @@ pub fn read_wots(pk: &WotsPublic, args: &[Vec<u8>]) -> Option<WotsSig> {
     }
     let sig = WotsSig { params: pk.params, hashes, digits };
     pk.verify(&sig).ok()?;
-    Some(sig)
+    (sig.digits[NIBBLES].is_multiple_of(VALUES as u8) && sig.digits[NIBBLES + 1] == 0).then_some(sig)
 }
 
-/// π1's 254 two-bit digits a signature commits to.
+/// π1's 381 two-bit digits a signature commits to.
 pub fn wots_digits(sig: &WotsSig) -> Vec<u8> {
-    sig.digits[..NIBBLES].iter().flat_map(|n| [n / 4, n % 4]).collect()
+    sig.digits[..=NIBBLES].iter().flat_map(|n| [n / 4, n % 4]).take(DIGITS).collect()
 }
 
 /// `[.., v]` to `[.., keys[v]]`, `v` in 0..4.
@@ -284,19 +284,32 @@ fn split(b: Builder) -> Builder {
     b.push_opcode(OP_TUCK).push_opcode(OP_DUP).push_opcode(OP_ADD).push_opcode(OP_DUP).push_opcode(OP_ADD).push_opcode(OP_SUB)
 }
 
+/// `[.., n_190, n_191]` to `[.., d_380]`, the padding checked to be 0.
+fn unpad(b: Builder) -> Builder {
+    split(b.push_int(0).push_opcode(OP_NUMEQUALVERIFY)).push_int(0).push_opcode(OP_NUMEQUALVERIFY)
+}
+
+/// `assert`'s check: the signature, its padding canonical, its digits
+/// dropped.
+pub fn wots_assert_verify(b: Builder, pk: &WotsPublic) -> Builder {
+    assert!(pk.params == wots_params(), "π1's key");
+    (0..=NIBBLES).fold(unpad(b.wots_verify(pk)), |b, _| b.push_opcode(OP_DROP))
+}
+
 /// `challenge_assert`'s reveal under a Winternitz key: the copied signature
 /// verified again (checksum included, as `assert` verified it, so a digit
-/// hashed forward to select another key fails), the padding digit dropped,
-/// the 127 digits parked on the altstack (`d_0` on top); then each digit's
-/// two 2-bit halves select the keys whose signatures follow in the witness.
+/// hashed forward to select another key fails), the padding checked, the
+/// digits parked on the altstack (`d_0` on top); then each 2-bit digit
+/// selects the key whose signature follows in the witness.
 pub fn wots_reveal_verify(b: Builder, pk: &WotsPublic, keys: &[[XOnlyPublicKey; VALUES]]) -> Builder {
     assert!(pk.params == wots_params() && keys.len() == DIGITS, "π1's key, a key set a digit");
-    let b = (0..NIBBLES).fold(b.wots_verify(pk).push_opcode(OP_DROP), |b, _| b.push_opcode(OP_TOALTSTACK));
-    (0..NIBBLES).fold(b, |b, n| {
+    let b = (0..=NIBBLES).fold(unpad(b.wots_verify(pk)), |b, _| b.push_opcode(OP_TOALTSTACK));
+    let b = (0..NIBBLES).fold(b, |b, n| {
         let b = split(b.push_opcode(OP_FROMALTSTACK)).push_opcode(OP_TOALTSTACK);
         let b = select(b, &keys[2 * n]).push_opcode(OP_CHECKSIGVERIFY);
         select(b.push_opcode(OP_FROMALTSTACK), &keys[2 * n + 1]).push_opcode(OP_CHECKSIGVERIFY)
-    })
+    });
+    select(b.push_opcode(OP_FROMALTSTACK), &keys[DIGITS - 1]).push_opcode(OP_CHECKSIGVERIFY)
 }
 
 /// The Winternitz reveal's witness elements, in consumption order: the
@@ -346,7 +359,7 @@ mod tests {
         let digits: Vec<u8> = (0..DIGITS).map(|i| ((i * 7 + i / 3) % 4) as u8).collect();
         let msg = nibbles_to_msg(&digits);
         assert_eq!(msg.len(), WOTS_BYTES as usize);
-        assert_eq!(msg[63] & 0xf, 0, "a nibble of padding");
+        assert_eq!(msg[95] & 0x3f, 0, "six bits of padding");
         let key = WotsKey::new(&Seed::from_label("hub"));
         let sig = read_wots(&key.public(), &key.sign(&digits)).unwrap();
         assert_eq!(wots_digits(&sig), digits);

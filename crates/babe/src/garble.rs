@@ -13,14 +13,14 @@
 //!   both labels: `H(L^u) + u·c`. The constant feature's term is public,
 //!   `D_ij0 − Σ_k s_ijk`, so the `s` cancel in the sum. Entries that are
 //!   zero for every `r_i` (Lemma 5's zeros) are left out: `n(8n + 3)`
-//!   field elements.
+//!   field elements for equal widths, otherwise Fr bits × (8 × Fq bits + 3).
 //! - **Decoding**: `Q_i = (Σ_k t_ijk)_j`, Jacobian, is `λ_i`-randomized
 //!   `r_i·π + ρ_i`; `Σ 2^i Q_i = r·π` as `Σ 2^i ρ_i = O`.
 //!
 //! The input labels are the encoding key `ek`: under BABE, the Lamport
 //! key whose signature on π1 is its encoding (§6.1.3).
 
-use ark_bn254::{Fq, Fr, G1Affine, G1Projective};
+use ark_bls12_381::{Fq, Fr, G1Affine, G1Projective};
 use ark_ec::CurveGroup;
 use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField, UniformRand, Zero};
 use ark_std::rand::Rng;
@@ -30,6 +30,7 @@ use crate::field::BITS;
 use crate::gadget::{circuit, BLOCKS, OUTPUTS};
 
 pub type Label = u128;
+const SCALARS: usize = Fr::MODULUS_BIT_SIZE as usize;
 
 /// The feature blocks (1 to 5: x, y, x², y², xy) each Jacobian
 /// coordinate's row of `C(δ, ϕ)` reads (Lemma 5), besides the constant.
@@ -61,13 +62,13 @@ impl Garbled {
     pub(crate) fn has_shape(&self) -> bool {
         static ANDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         self.ands.len() == *ANDS.get_or_init(|| circuit().ands())
-            && self.dre.len() == BITS * BITS * ROWS.iter().map(|row| row.len()).sum::<usize>()
-            && self.constant.len() == BITS
+            && self.dre.len() == SCALARS * BITS * ROWS.iter().map(|row| row.len()).sum::<usize>()
+            && self.constant.len() == SCALARS
     }
 
-    /// Its size serialized: 16 bytes a label, 32 a field element.
+    /// Its size serialized: 16 bytes a label, 48 a field element.
     pub fn size(&self) -> usize {
-        16 * self.ands.len() + 32 * (self.dre.len() + 3 * self.constant.len())
+        16 * self.ands.len() + 48 * (self.dre.len() + 3 * self.constant.len())
     }
 }
 
@@ -100,8 +101,8 @@ fn coeffs(delta: bool, phi: &G1Affine) -> [[Fq; 1 + BLOCKS]; 3] {
     if delta {
         let (x2, three) = (x * x, Fq::from(3u64));
         [
-            [Fq::from(6u64), x2, -y.double(), x, z, z],
-            [Fq::from(9u64) * y, z, -(y * y + Fq::from(9u64)), three * x * y, y, -three * x2],
+            [Fq::from(8u64), x2, -y.double(), x, z, z],
+            [Fq::from(12u64) * y, z, -(y * y + Fq::from(12u64)), three * x * y, y, -three * x2],
             [-x, Fq::from(1u64), z, z, z, z],
         ]
     } else {
@@ -112,7 +113,7 @@ fn coeffs(delta: bool, phi: &G1Affine) -> [[Fq; 1 + BLOCKS]; 3] {
 /// `ρ_0, …, ρ_{n−1}`, nonzero, uniform subject to `Σ 2^i ρ_i = O`.
 fn masks<R: Rng>(rng: &mut R) -> Vec<G1Affine> {
     loop {
-        let mut rho: Vec<G1Projective> = (0..BITS).map(|_| G1Projective::rand(rng)).collect();
+        let mut rho: Vec<G1Projective> = (0..SCALARS).map(|_| G1Projective::rand(rng)).collect();
         let sum = rho[1..].iter().rev().fold(G1Projective::zero(), |acc, p| acc.double() + p).double();
         rho[0] = -sum;
         if rho.iter().all(|p| !p.is_zero()) {
@@ -145,8 +146,8 @@ pub fn garble<R: Rng>(r: Fr, rng: &mut R) -> (Garbled, Encoding) {
 
     let r = r.into_bigint().to_bits_le();
     let rho = masks(rng);
-    let mut dre = Vec::with_capacity(BITS * (8 * BITS + 3));
-    let mut constant = Vec::with_capacity(BITS);
+    let mut dre = Vec::with_capacity(SCALARS * (8 * BITS + 3));
+    let mut constant = Vec::with_capacity(SCALARS);
     for (i, phi) in rho.iter().enumerate() {
         let cf = coeffs(r[i], phi);
         let lambda = loop {
@@ -206,7 +207,7 @@ pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective 
     assert_eq!(out.len(), OUTPUTS);
 
     let mut dre = gc.dre.iter();
-    let mut q = Vec::with_capacity(BITS);
+    let mut q = Vec::with_capacity(SCALARS);
     for (i, terms) in gc.constant.iter().enumerate() {
         let mut xyz = *terms;
         for (j, sum) in xyz.iter_mut().enumerate() {
@@ -262,7 +263,7 @@ mod tests {
             gc.dre.len(),
             gc.size() as f64 / (1 << 20) as f64
         );
-        assert_eq!(gc.dre.len() + 3 * gc.constant.len(), BITS * (8 * BITS + 3), "the paper's n(8n + 3)");
+        assert_eq!(gc.dre.len() + 3 * gc.constant.len(), SCALARS * (8 * BITS + 3));
         let pi: G1Affine = G1Projective::rand(rng).into();
         let x = input(&pi);
         let t = Instant::now();

@@ -1,12 +1,12 @@
 //! The Boolean part of BABE's garbled circuit (§5.6, steps 1 and 2): from
-//! π1's coordinate bits, check the point (x, y < p and y² = x³ + 3), and
+//! π1's coordinate bits, check x, y < p and y² = x³ + 4 (not subgroup), and
 //! output the bits of its features `x, y, x², y², xy`; for a point that
 //! fails, the generator's. The constant feature `1` needs no bits: the
 //! DRE's constant term carries it.
 
 use std::sync::OnceLock;
 
-use ark_bn254::{Fq, G1Affine};
+use ark_bls12_381::{Fq, G1Affine};
 use ark_ec::AffineRepr;
 use ark_ff::{BigInteger, PrimeField};
 
@@ -45,10 +45,9 @@ fn build() -> Circuit {
     let x2 = field::square_mod(b, x);
     let y2 = field::square_mod(b, y);
     let xy = field::mul_mod(b, x, y);
-    // x³ + 3, mod p
+    // x³ + 4, mod p
     let mut cols = field::product(b, &x2, x);
-    cols[0].push(Bit::Const(true));
-    cols[1].push(Bit::Const(true));
+    cols[2].push(Bit::Const(true));
     let x3 = field::compress(b, cols);
     let x3 = field::reduce(b, x3);
     let p = &Fq::MODULUS.to_bits_le()[..BITS];
@@ -71,7 +70,7 @@ fn build() -> Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_bn254::G1Projective;
+    use ark_bls12_381::G1Projective;
     use ark_ff::{BigInteger, UniformRand};
 
     fn expect(p: &G1Affine) -> Vec<bool> {
@@ -93,15 +92,16 @@ mod tests {
             bad[BITS..BITS + i + 1].iter_mut().for_each(|b| *b = !*b);
             assert_eq!(c.eval(&bad), expect(&g));
         }
-        // −g: on the curve, y = p − 2
         assert_eq!(c.eval(&input(&-g)), expect(&-g));
         // infinity, (0, 0): the fallback
         assert_eq!(c.eval(&input(&G1Affine::identity())), expect(&g));
-        // −g with x + p for x (1 + p < 2^254): the same point mod p, refused
-        let mut x = Fq::MODULUS;
-        assert!(!x.add_with_carry(&1u64.into()));
-        let mut over = input(&-g);
-        over[..BITS].copy_from_slice(&x.to_bits_le()[..BITS]);
+        let mut over = input(&G1Affine::new_unchecked(Fq::from(0), Fq::from(2)));
+        over[..BITS].copy_from_slice(&Fq::MODULUS.to_bits_le()[..BITS]);
+        assert_eq!(c.eval(&over), expect(&g));
+        let mut y = Fq::MODULUS;
+        assert!(!y.add_with_carry(&2u64.into()));
+        over[..BITS].fill(false);
+        over[BITS..].copy_from_slice(&y.to_bits_le()[..BITS]);
         assert_eq!(c.eval(&over), expect(&g));
     }
 }

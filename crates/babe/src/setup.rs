@@ -16,7 +16,7 @@
 //! L_{2d+k}^{v_k}`, the labels of its two bits, so a secret revealed on
 //! chain gives its digit's labels and no others.
 
-use ark_bn254::{Bn254, Fq, Fr, G2Affine};
+use ark_bls12_381::{Bls12_381, Fq, Fr, G2Affine};
 use ark_ff::{BigInteger, PrimeField, UniformRand};
 use anyhow::Context as _;
 use ark_groth16::{Proof, VerifyingKey};
@@ -36,7 +36,7 @@ pub type Secret = [u8; 32];
 /// `2d + 1`, of value `b_{2d} + 2·b_{2d+1}`.
 pub const VALUES: usize = 4;
 
-/// π1's digits: its 508 bits, two a digit.
+/// π1's digits: its 762 bits, two a digit.
 pub const DIGITS: usize = crate::field::BITS;
 
 /// The circuit's input bits as digits.
@@ -69,7 +69,7 @@ fn translate(s: &Secret, d: usize, v: usize, k: usize) -> Label {
 
 /// The instance of `seed` and `secrets` (one an input digit and value),
 /// for the statement `public`; and its `msg`.
-pub fn instance(seed: &[u8; 32], secrets: &[[Secret; VALUES]], vk: &VerifyingKey<Bn254>, public: &[Fr]) -> (Instance, Msg) {
+pub fn instance(seed: &[u8; 32], secrets: &[[Secret; VALUES]], vk: &VerifyingKey<Bls12_381>, public: &[Fr]) -> (Instance, Msg) {
     let rng = &mut ChaCha20Rng::from_seed(*seed);
     let r = Fr::rand(rng);
     let msg: Msg = rng.gen();
@@ -137,7 +137,7 @@ impl Instance {
     /// Its bytes, as the hub sends it and Alice keeps it: the garbled
     /// circuit, the table, the ciphertext, the hashlock.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(self.gc.size() + 64 * self.table.len() + 128);
+        let mut v = Vec::with_capacity(self.gc.size() + 64 * self.table.len() + 160);
         let put = |n: usize, v: &mut Vec<u8>| v.extend((n as u64).to_le_bytes());
         put(self.gc.ands.len(), &mut v);
         for l in &self.gc.ands {
@@ -180,10 +180,10 @@ impl Instance {
         let mut r = Reader(b);
         let ands_n = r.count(16)?;
         let ands = (0..ands_n).map(|_| r.label()).collect::<Option<Vec<Label>>>()?;
-        let dre_n = r.count(32)?;
-        let const_n = r.count(96)?;
-        // the field elements: a length, then each compressed (32 bytes)
-        let flat_len = 8 + 32 * (dre_n.checked_add(const_n.checked_mul(3)?)?);
+        let dre_n = r.count(48)?;
+        let const_n = r.count(144)?;
+        // the field elements: a length, then each compressed (48 bytes)
+        let flat_len = 8 + 48 * (dre_n.checked_add(const_n.checked_mul(3)?)?);
         let flat = Vec::<Fq>::deserialize_compressed(r.take(flat_len)?).ok()?;
         (flat.len() == dre_n + 3 * const_n).then_some(())?;
         let (dre, rest) = (flat[..dre_n].to_vec(), &flat[dre_n..]);
@@ -197,7 +197,7 @@ impl Instance {
             }
             table.push(e);
         }
-        let r_delta = G2Affine::deserialize_compressed(r.take(64)?).ok()?;
+        let r_delta = G2Affine::deserialize_compressed(r.take(96)?).ok()?;
         let masked = r.take(32)?.try_into().ok()?;
         let hmsg = r.take(32)?.try_into().ok()?;
         let inst = Instance { gc: Garbled { ands, dre, constant }, table, ct: Setup { r_delta, masked }, hmsg };
@@ -206,7 +206,7 @@ impl Instance {
 }
 
 /// Whether an opened instance (its seed and secrets) is the one committed.
-pub fn check_opened(commitment: &Hash, seed: &[u8; 32], secrets: &[[Secret; VALUES]], vk: &VerifyingKey<Bn254>, public: &[Fr]) -> bool {
+pub fn check_opened(commitment: &Hash, seed: &[u8; 32], secrets: &[[Secret; VALUES]], vk: &VerifyingKey<Bls12_381>, public: &[Fr]) -> bool {
     instance(seed, secrets, vk, public).0.commitment() == *commitment
 }
 
@@ -215,7 +215,7 @@ pub fn check_opened(commitment: &Hash, seed: &[u8; 32], secrets: &[[Secret; VALU
 /// the `revealed` ones, its circuit evaluated, and `msg` decrypted under
 /// `proof`, if it opens the hashlock. Any failure is an error, a panic of
 /// the evaluation among them.
-pub fn kept_msg(inst: &Instance, i: u64, opened: &[(u64, Vec<Secret>)], revealed: &[Secret], bits: &[bool], proof: &Proof<Bn254>) -> anyhow::Result<Msg> {
+pub fn kept_msg(inst: &Instance, i: u64, opened: &[(u64, Vec<Secret>)], revealed: &[Secret], bits: &[bool], proof: &Proof<Bls12_381>) -> anyhow::Result<Msg> {
     anyhow::ensure!(inst.has_shape(), "not of the circuit's shape");
     let secrets = interpolate(i, opened, revealed).context("its secrets don't interpolate")?;
     let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -235,7 +235,7 @@ pub fn kept_msg(inst: &Instance, i: u64, opened: &[(u64, Vec<Secret>)], revealed
 /// next is tried. One true kept instance is what cut-and-choose's
 /// soundness promises, however the others are broken, so None only when
 /// all have failed.
-pub fn answer(kept: impl IntoIterator<Item = (u64, anyhow::Result<Vec<u8>>)>, opened: &[(u64, Vec<Secret>)], revealed: &[Secret], bits: &[bool], proof: &Proof<Bn254>, mut failed: impl FnMut(u64, &anyhow::Error)) -> Option<(usize, Msg)> {
+pub fn answer(kept: impl IntoIterator<Item = (u64, anyhow::Result<Vec<u8>>)>, opened: &[(u64, Vec<Secret>)], revealed: &[Secret], bits: &[bool], proof: &Proof<Bls12_381>, mut failed: impl FnMut(u64, &anyhow::Error)) -> Option<(usize, Msg)> {
     for (k, (i, bytes)) in kept.into_iter().enumerate() {
         let msg = bytes.and_then(|b| Instance::from_bytes(&b).context("not an instance")).and_then(|inst| kept_msg(&inst, i, opened, revealed, bits, proof));
         match msg {

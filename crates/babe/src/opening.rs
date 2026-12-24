@@ -12,7 +12,7 @@
 //! what each side stores are the caller's.
 
 use anyhow::{ensure, Result};
-use ark_bn254::{Bn254, Fr};
+use ark_bls12_381::{Bls12_381, Fr};
 use ark_groth16::{Proof, VerifyingKey};
 use ark_std::rand::{CryptoRng, RngCore};
 use lichen_btc::keys::Seed;
@@ -41,7 +41,7 @@ pub struct Garbler {
     m: u32,
     dealer: Dealer,
     dealing: Dealing,
-    vk: VerifyingKey<Bn254>,
+    vk: VerifyingKey<Bls12_381>,
     public: Vec<Fr>,
 }
 
@@ -135,7 +135,7 @@ pub fn check<R: RngCore + CryptoRng>(commitments: &[Hash], kept: &[u32], dealing
 /// whose `msg` opens its hashlock. Any failure of a kept instance counts
 /// it false, `failed` hears why, and the next is tried
 /// ([`crate::setup::answer`]); None only when all have failed.
-pub fn answer(kept: impl IntoIterator<Item = (u32, Result<Vec<u8>>)>, opened: &[Opened], bits: &[bool], revealed: &[Secret], proof: &Proof<Bn254>, failed: impl FnMut(u64, &anyhow::Error)) -> Option<(usize, Msg)> {
+pub fn answer(kept: impl IntoIterator<Item = (u32, Result<Vec<u8>>)>, opened: &[Opened], bits: &[bool], revealed: &[Secret], proof: &Proof<Bls12_381>, failed: impl FnMut(u64, &anyhow::Error)) -> Option<(usize, Msg)> {
     let digits = crate::setup::digits(bits);
     let of_digits: Vec<(u64, Vec<Secret>)> = opened.iter().map(|o| (u64::from(o.i), o.shares.iter().zip(&digits).map(|(s, v)| s[*v as usize]).collect())).collect();
     crate::setup::answer(kept.into_iter().map(|(i, b)| (u64::from(i), b)), &of_digits, revealed, bits, proof, failed)

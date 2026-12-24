@@ -48,7 +48,7 @@ use lichen_btc::tx::Timelock;
 use lichen_contract::{Core, ContractCtx, Presign, Role, POST_CSV};
 use lichen_wots::{Chain, WotsExt, WotsPublic, WotsPublicOf};
 
-use crate::reveal::{read_wots, wots_digits, wots_params, wots_reveal_verify, LamportPub, Preimage};
+use crate::reveal::{read_wots, wots_assert_verify, wots_digits, wots_params, wots_reveal_verify, LamportPub, Preimage};
 use crate::setup::{Hash, DIGITS, VALUES};
 
 /// BABE's tail windows, relative, in blocks: `Δ2` for her challenge, `Δ1`
@@ -59,7 +59,7 @@ pub struct Windows {
     pub delta1: u16,
 }
 
-/// How the hub signs π1's 254 two-bit digits in `assert`. A graph made
+/// How the hub signs π1's 381 two-bit digits in `assert`. A graph made
 /// before this choice existed is `Lamport`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Pi1 {
@@ -248,13 +248,13 @@ impl Graph {
     /// txid the same, and so have her challenge a true assertion; nor does
     /// the chain have to carry what a hub withholding them could as well
     /// post false. She challenges an assertion she has no valid proof of.
-    /// A Winternitz signature is verified with its checksum, and its message
-    /// digits dropped.
+    /// A Winternitz signature is verified with its checksum and its padding,
+    /// as `challenge_assert` requires of its copy, and its digits dropped.
     fn assert_leaf(&self) -> Leaf {
         let (b, tl) = signed(&self.ctx(), after(POST_CSV));
         let b = match &self.tail.pi1 {
             Pi1::Lamport(key) => key.verify(b),
-            Pi1::Wots(pk) => verify_drop(b, pk),
+            Pi1::Wots(pk) => wots_assert_verify(b, pk),
         };
         ok_leaf("assert", b, tl)
     }
@@ -463,6 +463,6 @@ mod tests {
             let text = serde_json::to_string(&pi1).unwrap();
             assert_eq!(serde_json::from_str::<Pi1>(&text).unwrap(), pi1);
         }
-        assert!(serde_json::to_string(&Pi1::Wots(wots.public())).unwrap().starts_with(r#"{"Wots":{"params":{"message_digits":128,"checksum_digits":3},"digits":["#));
+        assert!(serde_json::to_string(&Pi1::Wots(wots.public())).unwrap().starts_with(r#"{"Wots":{"params":{"message_digits":192,"checksum_digits":3},"digits":["#));
     }
 }
