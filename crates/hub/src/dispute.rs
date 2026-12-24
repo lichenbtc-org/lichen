@@ -15,6 +15,7 @@ use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxOut, Txid};
 use lichen_babe::graph::Graph;
 use lichen_babe::opening::answer;
 use lichen_babe::setup::digits;
+use lichen_babe::statement::Proof;
 use lichen_btc::adaptor::AdaptorSig;
 use lichen_btc::sighash::sign_tapscript;
 use lichen_btc::taptree::TapTree;
@@ -22,7 +23,7 @@ use lichen_btc::witness::tapscript_witness;
 use lichen_chain::{Chain, NodeWallet};
 use lichen_contract::PartyKeys;
 use lichen_proto::hp::Disputed;
-use lichen_proto::setup::{link_args, Opened};
+use lichen_proto::setup::link_args;
 use lichen_proto::{anchor_vout, sign_anchor, Built, Record};
 
 use crate::l2::{Bits, Ctx, FrontStep, ProverInput};
@@ -224,7 +225,7 @@ impl<L: HubL2> Inner<L> {
             self.note(format!("contract {cid}: asserting a forged proof against the claim"));
             let mut other = journal.clone();
             other[0] ^= 1;
-            lichen_babe::statement::mock_prove(&other)
+            lichen_babe::statement::mock_prove(self.cfg.statement.suite(), &other)
         } else {
             let input = match self.l2.prover_input(self, d)? {
                 ProverInput::Holds(i) => i,
@@ -239,12 +240,12 @@ impl<L: HubL2> Inner<L> {
                 }
             };
             match self.cfg.statement.hp_kind()? {
-                lichen_babe::statement::Kind::Mock => {
+                lichen_babe::statement::Kind::Mock(suite) => {
                     // for the guest's tests: the statement's input, as the prover takes it
                     if let Ok(dir) = std::env::var("LICHEN_DUMP_HP") {
                         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("hp-{cid}.bin")), &input);
                     }
-                    lichen_babe::statement::mock_prove(&journal)
+                    lichen_babe::statement::mock_prove(suite, &journal)
                 }
                 lichen_babe::statement::Kind::Risc0(_) | lichen_babe::statement::Kind::Sp1(_) | lichen_babe::statement::Kind::Sp1Own(..) => match self.hp_proof(cid, &input, &journal)? {
                     Some(p) => p,
@@ -252,8 +253,8 @@ impl<L: HubL2> Inner<L> {
                 },
             }
         };
-        let bits = lichen_babe::gadget::input(&proof.a);
-        let wire = assert_wire(&self.cfg.seed, cid, &d.graph.tail.pi1, &digits(&bits));
+        let bits = proof.pi1_bits();
+        let wire = assert_wire(self.cfg.statement.suite(), &self.cfg.seed, cid, &d.graph.tail.pi1, &digits(&bits));
         let tx = d.finish("assert", wire)?;
         self.post(cid, &tx)?;
         self.note(format!("contract {cid}: asserted ({} vB)", tx.vsize()));
@@ -266,11 +267,11 @@ impl<L: HubL2> Inner<L> {
     /// ([`Config::prover`]; LICHEN_HP_PROVER names another) runs in the
     /// background, one a contract, its files in `hp/<cid>/`. None while it
     /// proves; a failed prover is run again.
-    fn hp_proof(&self, cid: u32, input: &[u8], journal: &[u8]) -> Result<Option<ark_groth16::Proof<ark_bn254::Bn254>>> {
+    fn hp_proof(&self, cid: u32, input: &[u8], journal: &[u8]) -> Result<Option<Proof>> {
         let dir = self.hp_dir(cid);
         let seal = dir.join("proof.seal");
         if seal.exists() {
-            let p = lichen_babe::statement::proof_from_seal(&std::fs::read(&seal)?).context("the prover's seal")?;
+            let p = lichen_babe::statement::proof_from_seal(self.cfg.statement.suite(), &std::fs::read(&seal)?).context("the prover's seal")?;
             ensure!(self.cfg.statement.hp_kind()?.verify(journal, &p), "the prover's proof doesn't verify for this contract");
             self.note_once(format!("contract {cid}: the statement proved; asserting"));
             return Ok(Some(p));
@@ -305,21 +306,21 @@ impl<L: HubL2> Inner<L> {
     /// made it: the mock's (or the forged one) from the journal, the
     /// prover's from its seal. None if its prover has not made one. Nothing
     /// more is kept for it.
-    fn hp_made(&self, d: &Disputed) -> Result<Option<ark_groth16::Proof<ark_bn254::Bn254>>> {
+    fn hp_made(&self, d: &Disputed) -> Result<Option<Proof>> {
         let cid = d.record.cid();
         let mut journal = self.l2.journal(&d.record)?;
         if self.forge_assertions.load(std::sync::atomic::Ordering::Relaxed) {
             journal[0] ^= 1;
-            return Ok(Some(lichen_babe::statement::mock_prove(&journal)));
+            return Ok(Some(lichen_babe::statement::mock_prove(self.cfg.statement.suite(), &journal)));
         }
         match self.cfg.statement.hp_kind()? {
-            lichen_babe::statement::Kind::Mock => Ok(Some(lichen_babe::statement::mock_prove(&journal))),
+            lichen_babe::statement::Kind::Mock(suite) => Ok(Some(lichen_babe::statement::mock_prove(suite, &journal))),
             lichen_babe::statement::Kind::Risc0(_) | lichen_babe::statement::Kind::Sp1(_) | lichen_babe::statement::Kind::Sp1Own(..) => {
                 let seal = self.hp_dir(cid).join("proof.seal");
                 if !seal.exists() {
                     return Ok(None);
                 }
-                Ok(Some(lichen_babe::statement::proof_from_seal(&std::fs::read(&seal)?).context("the prover's seal")?))
+                Ok(Some(lichen_babe::statement::proof_from_seal(self.cfg.statement.suite(), &std::fs::read(&seal)?).context("the prover's seal")?))
             }
         }
     }
@@ -358,7 +359,8 @@ impl<L: HubL2> Inner<L> {
         let presigs: Vec<[AdaptorSig; lichen_babe::setup::VALUES]> = keys.hub_presigs.iter().map(|s| s.each_ref().map(AdaptorSig::from)).collect();
         let (posted, revealed) = keys.extract(&presigs, &link_args(&tx)).context("the challenge's secrets")?;
         ensure!(posted == asserted.digits, "the challenge reveals other digits than asserted");
-        let opened: Vec<_> = self.hp_prepared(cid)?.opened.iter().map(Opened::read).collect::<Result<_>>()?;
+        let suite = self.cfg.statement.suite();
+        let opened: Vec<_> = self.hp_prepared(cid)?.opened.iter().map(|o| o.read(suite)).collect::<Result<_>>()?;
         let dir = self.hp_dir(cid);
         let kept = keys.kept.iter().map(|i| (*i, std::fs::read(dir.join(format!("instance-{i}.bin"))).map_err(anyhow::Error::from)));
         let failed = |i: u64, e: &anyhow::Error| self.note(format!("contract {cid}: kept instance {i} doesn't answer: {e:#}"));

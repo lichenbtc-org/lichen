@@ -7,8 +7,10 @@
 use anyhow::{ensure, Context, Result};
 use lichen_babe::opening;
 pub use lichen_babe::opening::soundness;
-use lichen_babe::setup::{Secret, DIGITS, VALUES};
+use lichen_babe::setup::{Secret, VALUES};
+use lichen_babe::statement::Proof;
 use lichen_babe::vsss::Dealing;
+use lichen_babe::Suite;
 use serde::{Deserialize, Serialize};
 
 use crate::Net;
@@ -26,9 +28,10 @@ impl Opened {
     pub fn of(o: &opening::Opened) -> Opened {
         Opened { i: o.i, seed: hex::encode(o.seed), shares: shares_to_hex(&o.shares) }
     }
-    pub fn read(&self) -> Result<opening::Opened> {
+    /// It, of a contract of `suite`.
+    pub fn read(&self, suite: Suite) -> Result<opening::Opened> {
         let seed = hex::decode(&self.seed)?.try_into().map_err(|_| anyhow::anyhow!("a seed of other than 32 bytes"))?;
-        Ok(opening::Opened { i: self.i, seed, shares: shares_from_hex(&self.shares)? })
+        Ok(opening::Opened { i: self.i, seed, shares: shares_from_hex(suite, &self.shares)? })
     }
 }
 
@@ -59,17 +62,17 @@ pub fn dealing_to_hex(d: &Dealing) -> String {
     hex::encode(v)
 }
 
-/// The dealing of `hex` for `DIGITS` digits of polynomials of `degree`.
-pub fn dealing_from_hex(h: &str, degree: usize) -> Result<Dealing> {
+/// The dealing of `hex` for `suite`'s digits of polynomials of `degree`.
+pub fn dealing_from_hex(suite: Suite, h: &str, degree: usize) -> Result<Dealing> {
     use k256::elliptic_curve::sec1::FromEncodedPoint;
     let b = hex::decode(h)?;
-    ensure!(b.len() == DIGITS * VALUES * (degree + 1) * 33, "a dealing of {} bytes", b.len());
+    ensure!(b.len() == suite.digits() * VALUES * (degree + 1) * 33, "a dealing of {} bytes", b.len());
     let mut points = b.chunks(33).map(|c| {
         let e = k256::EncodedPoint::from_bytes(c).ok().context("a point's encoding")?;
         Option::<k256::AffinePoint>::from(k256::AffinePoint::from_encoded_point(&e)).map(k256::ProjectivePoint::from).context("not a point")
     });
-    let mut commitments = Vec::with_capacity(DIGITS);
-    for _ in 0..DIGITS {
+    let mut commitments = Vec::with_capacity(suite.digits());
+    for _ in 0..suite.digits() {
         let mut poly: [Vec<k256::ProjectivePoint>; VALUES] = Default::default();
         for c in poly.iter_mut() {
             *c = (0..=degree).map(|_| points.next().expect("counted")).collect::<Result<_>>()?;
@@ -83,9 +86,9 @@ pub fn shares_to_hex(s: &[[Secret; VALUES]]) -> String {
     hex::encode(s.iter().flatten().flatten().copied().collect::<Vec<u8>>())
 }
 
-pub fn shares_from_hex(h: &str) -> Result<Vec<[Secret; VALUES]>> {
+pub fn shares_from_hex(suite: Suite, h: &str) -> Result<Vec<[Secret; VALUES]>> {
     let b = hex::decode(h)?;
-    ensure!(b.len() == DIGITS * VALUES * 32, "shares of {} bytes", b.len());
+    ensure!(b.len() == suite.digits() * VALUES * 32, "shares of {} bytes", b.len());
     Ok(b.chunks(VALUES * 32).map(|d| core::array::from_fn(|v| d[32 * v..32 * v + 32].try_into().expect("32"))).collect())
 }
 
@@ -118,7 +121,8 @@ impl Asserted {
         let digits = pi1.read(args).context("π1 signed under the hub's key")?;
         let signed = match pi1 {
             Pi1::Lamport(_) => {
-                let signed = Graph::read_assert(args).context("assert's arguments")?;
+                let suite = pi1.suite().context("π1's key is of no curve")?;
+                let signed = Graph::read_assert(suite, args).context("assert's arguments")?;
                 Signed::Lamport(signed.iter().map(|a| a[..].try_into().context("a preimage's length")).collect::<Result<_>>()?)
             }
             Pi1::Wots(pk) => Signed::Wots(lichen_babe::reveal::read_wots(pk, args).context("a Winternitz signature")?),
@@ -137,53 +141,73 @@ impl Asserted {
     }
 
     /// The whole proof, π1 the chain's and π2 and π3 `pi2` and `pi3` (as
-    /// the hub hands them over), if they are points.
-    pub fn proof(&self, pi2: &[u8], pi3: &[u8]) -> Option<ark_groth16::Proof<ark_bn254::Bn254>> {
-        lichen_babe::statement::proof_of(&self.bits, pi2, pi3)
+    /// the hub hands them over), if they are points of the contract's
+    /// `suite`.
+    pub fn proof(&self, suite: Suite, pi2: &[u8], pi3: &[u8]) -> Option<Proof> {
+        lichen_babe::statement::proof_of(suite, &self.bits, pi2, pi3)
     }
 
     /// The proof the hub answers a challenge on: `own`, the one it made
     /// and asserted, if it is of the π1 on chain. The chain carries no π2
     /// and π3 to fall back on.
-    pub fn answered_on(&self, own: Option<ark_groth16::Proof<ark_bn254::Bn254>>) -> Option<ark_groth16::Proof<ark_bn254::Bn254>> {
-        own.filter(|p| lichen_babe::gadget::input(&p.a) == self.bits)
+    pub fn answered_on(&self, own: Option<Proof>) -> Option<Proof> {
+        own.filter(|p| p.pi1_bits() == self.bits)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Asserted, Signed};
-    use lichen_babe::statement::{mock_prove, pi23_to_bytes};
+    use lichen_babe::statement::{mock_prove, pi23_to_bytes, Kind, Proof};
+    use lichen_babe::Suite;
 
-    fn asserted(proof: &ark_groth16::Proof<ark_bn254::Bn254>) -> Asserted {
-        let bits = lichen_babe::gadget::input(&proof.a);
+    fn asserted(proof: &Proof) -> Asserted {
+        let bits = proof.pi1_bits();
         let digits = lichen_babe::setup::digits(&bits);
         Asserted { digits, bits, signed: Signed::Lamport(vec![]) }
     }
 
-    #[test]
-    fn a_challenge_is_answered_on_the_hubs_own_proof_of_the_asserted_pi1() {
-        let proof = mock_prove(b"journal");
+    fn answered_on_the_hubs_own_proof(suite: Suite) {
+        let proof = mock_prove(suite, b"journal");
         let on_chain = asserted(&proof);
         assert_eq!(on_chain.answered_on(Some(proof.clone())), Some(proof.clone()));
         assert_eq!(on_chain.answered_on(None), None);
         // Another π1 than the one asserted (say, of another journal): none.
-        let other = mock_prove(b"another journal");
+        let other = mock_prove(suite, b"another journal");
         assert_eq!(on_chain.answered_on(Some(other)), None);
     }
 
     #[test]
-    fn the_whole_proof_is_the_chains_pi1_and_the_hubs_pi2_and_pi3() {
-        let proof = mock_prove(b"journal");
+    fn a_challenge_is_answered_on_the_hubs_own_proof_of_the_asserted_pi1() {
+        answered_on_the_hubs_own_proof(Suite::Bn254);
+    }
+
+    #[test]
+    fn a_challenge_is_answered_on_the_hubs_own_proof_of_the_asserted_pi1_on_bls12_381() {
+        answered_on_the_hubs_own_proof(Suite::Bls12_381);
+    }
+
+    fn the_whole_proof(suite: Suite) {
+        let proof = mock_prove(suite, b"journal");
         let on_chain = asserted(&proof);
         let (pi2, pi3) = pi23_to_bytes(&proof);
-        assert_eq!(on_chain.proof(&pi2, &pi3), Some(proof.clone()));
+        assert_eq!(on_chain.proof(suite, &pi2, &pi3), Some(proof.clone()));
         // Of another proof: no point mismatch, but another proof, which
         // does not verify.
-        let (pi2, pi3) = pi23_to_bytes(&mock_prove(b"another journal"));
-        let mixed = on_chain.proof(&pi2, &pi3).unwrap();
-        assert!(!lichen_babe::statement::Kind::Mock.verify(b"journal", &mixed));
+        let (pi2, pi3) = pi23_to_bytes(&mock_prove(suite, b"another journal"));
+        let mixed = on_chain.proof(suite, &pi2, &pi3).unwrap();
+        assert!(!Kind::Mock(suite).verify(b"journal", &mixed));
         // None handed over: no proof.
-        assert_eq!(on_chain.proof(&[], &[]), None);
+        assert_eq!(on_chain.proof(suite, &[], &[]), None);
+    }
+
+    #[test]
+    fn the_whole_proof_is_the_chains_pi1_and_the_hubs_pi2_and_pi3() {
+        the_whole_proof(Suite::Bn254);
+    }
+
+    #[test]
+    fn the_whole_proof_is_the_chains_pi1_and_the_hubs_pi2_and_pi3_on_bls12_381() {
+        the_whole_proof(Suite::Bls12_381);
     }
 }

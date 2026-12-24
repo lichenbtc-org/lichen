@@ -21,6 +21,7 @@ use lichen_babe::reveal::{check_presigs, points};
 use lichen_babe::setup::{Secret, VALUES};
 use lichen_babe::statement::Kind;
 use lichen_babe::vsss::{deal, Dealer};
+use lichen_babe::Suite;
 use lichen_btc::adaptor::AdaptorSig;
 use lichen_btc::secp256k1::{Message, XOnlyPublicKey};
 use rand_chacha::ChaCha20Rng;
@@ -343,8 +344,8 @@ pub fn garbler(s: &ContractSecrets, n: u32, m: u32, kind: &Kind, journal: &[u8])
 
 /// Her dealer of a contract opened before the dealing was bound to the
 /// contract's journal (from the contract's seed alone), for its dispute.
-fn unbound_dealer(s: &ContractSecrets, n: u32, m: u32) -> Dealer {
-    deal(lichen_babe::setup::DIGITS, (n - m) as usize, &mut ChaCha20Rng::from_seed(s.hp_seed().derive_bytes("dealing"))).0
+fn unbound_dealer(suite: Suite, s: &ContractSecrets, n: u32, m: u32) -> Dealer {
+    deal(suite.digits(), (n - m) as usize, &mut ChaCha20Rng::from_seed(s.hp_seed().derive_bytes("dealing"))).0
 }
 
 /// The hub's adaptor keys, `challenge_assert`'s sighash and the hub's
@@ -361,7 +362,7 @@ pub fn revealed(s: &ContractSecrets, n: u32, m: u32, kind: &Kind, journal: &[u8]
     if check_presigs(keys, msg, &points(g.dealing()), presigs) {
         return g.reveal(digits);
     }
-    let dealer = unbound_dealer(s, n, m);
+    let dealer = unbound_dealer(kind.suite(), s, n, m);
     digits.iter().enumerate().map(|(j, v)| dealer.reveal(j, *v)).collect()
 }
 
@@ -377,22 +378,20 @@ mod tests {
     use super::*;
     use lichen_babe::reveal::{complete, extract, extract_wots, read_wots, reveal_args, AdaptorKeys, LamportKey, WotsKey};
     use lichen_proto::setup::{Asserted, Signed};
-    use lichen_babe::setup::DIGITS;
 
     /// Her challenge reveals the secrets of the dealing the hub's
     /// pre-signatures are adapted to: bound to the journal, or, for a
     /// contract opened before, from the contract's seed alone. The hub
     /// extracts them from her completions either way.
-    #[test]
-    fn her_reveal_follows_the_dealing_the_hub_presigned() {
+    fn her_reveal_follows_the_dealing(suite: Suite) {
         let s = ContractSecrets::new(&[1; 32], "n");
-        let (n, m, kind, journal) = (4, 2, Kind::Mock, [7u8; 68]);
+        let (n, m, kind, journal) = (4, 2, Kind::Mock(suite), [7u8; 68]);
         let hub = Seed::from_label("hub");
-        let (lamport, adaptor) = (LamportKey::new(&hub, DIGITS), AdaptorKeys::new(&hub, DIGITS));
+        let (lamport, adaptor) = (LamportKey::new(&hub, suite.digits()), AdaptorKeys::new(&hub, suite.digits()));
         let msg = Message::from_digest([3; 32]);
-        let digits: Vec<u8> = (0..DIGITS).map(|j| (j % VALUES) as u8).collect();
+        let digits: Vec<u8> = (0..suite.digits()).map(|j| (j % VALUES) as u8).collect();
         let bound = points(garbler(&s, n, m, &kind, &journal).dealing());
-        let unbound = points(&deal(DIGITS, (n - m) as usize, &mut ChaCha20Rng::from_seed(s.hp_seed().derive_bytes("dealing"))).1);
+        let unbound = points(&deal(suite.digits(), (n - m) as usize, &mut ChaCha20Rng::from_seed(s.hp_seed().derive_bytes("dealing"))).1);
         assert_ne!(bound, unbound);
         for pts in [bound, unbound] {
             let presigs = adaptor.presign(&msg, &pts);
@@ -405,11 +404,21 @@ mod tests {
             let args = reveal_args(&lamport.sign(&digits), &sigs);
             assert_eq!(extract(&lamport.public(), &presigs, &args).unwrap(), (digits.clone(), secrets.clone()));
             // the same under a Winternitz key, her challenge copying the signature as she read it
-            let (wots, bits) = (WotsKey::new(&hub), vec![]);
+            let (wots, bits) = (WotsKey::new(suite, &hub), vec![]);
             let sig = read_wots(&wots.public(), &wots.sign(&digits)).unwrap();
             let wire = Asserted { digits: digits.clone(), bits, signed: Signed::Wots(sig) }.challenge_wire(&sigs);
             let args: Vec<Vec<u8>> = wire.into_iter().rev().collect();
             assert_eq!(extract_wots(&wots.public(), &presigs, &args).unwrap(), (digits.clone(), secrets));
         }
+    }
+
+    #[test]
+    fn her_reveal_follows_the_dealing_the_hub_presigned() {
+        her_reveal_follows_the_dealing(Suite::Bn254);
+    }
+
+    #[test]
+    fn her_reveal_follows_the_dealing_the_hub_presigned_on_bls12_381() {
+        her_reveal_follows_the_dealing(Suite::Bls12_381);
     }
 }

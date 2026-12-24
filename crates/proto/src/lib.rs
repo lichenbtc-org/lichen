@@ -159,7 +159,10 @@ pub fn default_duration(net: Net) -> u32 {
 /// the program `image` (its verifying key's hash) under the setup of
 /// digest `SETUP` (`lichen_babe::sp1::setup_digest`, in hex),
 /// `hub-proves-mock` a proof of a toy circuit anyone can make, for tests
-/// of the protocol (`lichen_babe::statement`). Both sides must run the
+/// of the protocol (`lichen_babe::statement`), and
+/// `hub-proves-mock-bls12-381` the same on BLS12-381, every other on
+/// BN254: the statement alone fixes a contract's curve
+/// ([`Statement::suite`]). Both sides must run the
 /// same one: the hub's info and a contract's record name it
 /// ([`Statement::id`]), and a contract of another is refused
 /// ([`Record::build`]), so one opened under an SP1 setup this build no
@@ -177,19 +180,21 @@ pub enum Prover {
     Risc0,
     Sp1,
     Mock,
+    MockBls12_381,
 }
 
 impl Statement {
     /// One of this build's statements by its id ([`Statement::id`]), for
     /// the guest `image`: `hub-proves`, `hub-proves-sp1/SETUP` of this
-    /// build's SP1 setup, or `hub-proves-mock`.
+    /// build's SP1 setup, `hub-proves-mock` or `hub-proves-mock-bls12-381`.
     pub fn parse(s: &str, image: [u8; 32]) -> Result<Statement> {
         let prover = match s {
             "hub-proves" => Prover::Risc0,
             "hub-proves-mock" => Prover::Mock,
+            "hub-proves-mock-bls12-381" => Prover::MockBls12_381,
             s if s == sp1_id() => Prover::Sp1,
             s if s.starts_with("hub-proves-sp1") => bail!("{s}: an SP1 statement of another setup than this build's, {}", sp1_id()),
-            _ => bail!("a statement is `hub-proves`, `{}` or `hub-proves-mock`", sp1_id()),
+            _ => bail!("a statement is `hub-proves`, `{}`, `hub-proves-mock` or `hub-proves-mock-bls12-381`", sp1_id()),
         };
         Ok(Statement { prover, image })
     }
@@ -201,6 +206,7 @@ impl Statement {
             Prover::Risc0 => "hub-proves".into(),
             Prover::Sp1 => sp1_id(),
             Prover::Mock => "hub-proves-mock".into(),
+            Prover::MockBls12_381 => "hub-proves-mock-bls12-381".into(),
         }
     }
 }
@@ -476,10 +482,10 @@ pub struct ProofRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProofParts {
-    /// π2, compressed (64 bytes).
+    /// π2, compressed (64 bytes on BN254, 96 on BLS12-381).
     #[serde(with = "lichen_babe::hexbytes::bytes")]
     pub pi2: Vec<u8>,
-    /// π3, compressed (32 bytes).
+    /// π3, compressed (32 bytes on BN254, 48 on BLS12-381).
     #[serde(with = "lichen_babe::hexbytes::bytes")]
     pub pi3: Vec<u8>,
 }
@@ -577,6 +583,7 @@ impl Record {
     /// the L2's (`layer`).
     pub fn build(&self, statement: &Statement, layer: &dyn Layer) -> Result<Built> {
         ensure!(statement.id() == self.statement, "the contract runs {}, not {}", self.statement, statement.id());
+        ensure!(self.dispute.pi1().suite() == Some(statement.suite()), "the contract's π1 key is not of {}'s curve", self.statement);
         Ok(Built(lichen_babe::graph::Graph::new(layer.front(self)?, self.dispute.tail())?))
     }
     pub fn signed(&self) -> Signed {
@@ -881,5 +888,160 @@ mod pricing_tests {
 
     fn p_week(d: u128, ppm: u128) -> u64 {
         (d * ppm * 1008 * 600).div_ceil(YEAR_SECS * 1_000_000) as u64
+    }
+}
+
+#[cfg(test)]
+mod curve_tests {
+    use super::*;
+    use crate::hp::HpKeys;
+    use crate::setup::{dealing_from_hex, dealing_to_hex, Asserted, Opened as OpenedHex, Signed};
+    use lichen_babe::graph::{link_leaf, Front, FrontLink, Payout, Windows};
+    use lichen_babe::opening::Garbler;
+    use lichen_babe::reveal::{AdaptorKeys, LamportKey, LamportPub, WotsKey};
+    use lichen_babe::setup::Instance;
+    use lichen_babe::statement::{mock_prove, pi23_to_bytes, proof_from_bytes, proof_to_bytes, Kind};
+    use lichen_babe::Suite;
+    use lichen_btc::keys::Seed;
+    use lichen_contract::{PartyKeys, Role};
+
+    fn statement(id: &str) -> Statement {
+        Statement::parse(id, [3; 32]).unwrap()
+    }
+
+    #[test]
+    fn every_statement_parses_back_and_names_its_curve() {
+        let sp1 = sp1_id();
+        for (id, suite) in [("hub-proves", Suite::Bn254), (sp1.as_str(), Suite::Bn254), ("hub-proves-mock", Suite::Bn254), ("hub-proves-mock-bls12-381", Suite::Bls12_381)] {
+            let s = statement(id);
+            assert_eq!(s.id(), id);
+            assert_eq!(statement(&s.id()), s);
+            assert_eq!(s.suite(), suite, "{id}");
+            assert_eq!(s.hp_kind().unwrap().suite(), suite, "{id}");
+        }
+        for id in ["", "hub-proves-bls12-381", "hub-proves-mock-bn254", "hub-proves-mock-bls12-381 "] {
+            assert!(Statement::parse(id, [3; 32]).is_err(), "{id}");
+        }
+    }
+
+    struct OneLink {
+        terms: Terms,
+        params: ContractParams,
+        pubs: [PartyPubKeys; 2],
+    }
+
+    impl Front for OneLink {
+        fn core(&self) -> Core<'_> {
+            Core { terms: &self.terms, params: &self.params, pubs: &self.pubs, close_spk: &self.pubs[0].payout_spk }
+        }
+        fn links(&self) -> Result<Vec<FrontLink>> {
+            let ctx = self.core().ctx();
+            Ok(vec![FrontLink { name: "request", poster: Role::User, leaf: link_leaf(&ctx, "request", true, |b| b), shape: vec![], extra: vec![], terminal: "request_timeout", window: 3, pays: Payout::User }])
+        }
+        fn pay(&self, _: Payout, available: Amount) -> Result<Vec<TxOut>> {
+            Ok(vec![TxOut { value: available, script_pubkey: self.pubs[0].payout_spk.clone() }])
+        }
+        fn success(&self) -> Payout {
+            Payout::Hub
+        }
+    }
+
+    struct OneLinkLayer;
+
+    impl Layer for OneLinkLayer {
+        fn front(&self, record: &Record) -> Result<Box<dyn Front>> {
+            Ok(Box::new(OneLink { terms: record.terms, params: params(record.network), pubs: record.pubs.clone() }))
+        }
+        fn journal(&self, _: &Record) -> Result<Vec<u8>> {
+            Ok(vec![7; 68])
+        }
+    }
+
+    fn record(statement: &Statement, wots: bool) -> Record {
+        let (suite, seed) = (statement.suite(), Seed::from_label("hub"));
+        let pubs = [Role::User, Role::Hub].map(|r| PartyKeys::from_seed(r, Seed::from_label("party")).public());
+        let terms = Terms { id: 1, unit: Amount::from_sat(1_000), bits: 10, low_bits: 0, deposit: 400, t_close: 100_000, reserve_alice: Amount::from_sat(20_000), reserve_hub: Amount::from_sat(100_000), rest: 0, no_equiv: false };
+        let dispute = HpKeys {
+            hub_lamport: if wots { LamportPub(vec![]) } else { LamportKey::new(&seed, suite.digits()).public() },
+            hub_wots: wots.then(|| WotsKey::new(suite, &seed).public()),
+            hub_adaptor: AdaptorKeys::new(&seed, suite.digits()).public(),
+            n: 4,
+            kept: vec![1, 2],
+            hmsg: vec![[1; 32], [2; 32]],
+            hp_windows: Windows { delta2: 40, delta1: 40 },
+            deposit: OutPoint::null(),
+            hub_presigs: vec![],
+            l2: serde_json::Value::Null,
+        };
+        Record { statement: statement.id(), network: Net::Regtest, terms, pubs, l2_address: [7; 32], funding: OutPoint::null(), hub_sigs: HashMap::new(), alice_sigs: HashMap::new(), fee: 0, dispute }
+    }
+
+    #[test]
+    fn a_record_is_built_under_its_statements_curve_alone() {
+        let (bn, bls) = (statement("hub-proves-mock"), statement("hub-proves-mock-bls12-381"));
+        for (made, other) in [(&bn, &bls), (&bls, &bn)] {
+            for wots in [false, true] {
+                let r = record(made, wots);
+                r.build(made, &OneLinkLayer).unwrap();
+                assert!(r.build(other, &OneLinkLayer).is_err());
+                let relabelled = Record { statement: other.id(), ..r };
+                let e = relabelled.build(other, &OneLinkLayer).err().expect("keys of the other curve");
+                assert!(format!("{e:#}").contains("curve"), "{e:#}");
+                assert!(relabelled.build(made, &OneLinkLayer).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_record_loads_on_bn254_and_an_unnamed_statement_is_refused() {
+        let (bn, bls) = (statement("hub-proves-mock"), statement("hub-proves-mock-bls12-381"));
+        let mut old = serde_json::to_value(record(&bn, false)).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        assert!(!fields.contains_key("fee") && !fields.contains_key("hub_wots"));
+        for f in ["network", "hub_presigs", "l2"] {
+            fields.remove(f).unwrap();
+        }
+        let r: Record = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((r.network, r.fee), (Net::default(), 0));
+        r.build(&bn, &OneLinkLayer).unwrap();
+        assert!(r.build(&bls, &OneLinkLayer).is_err());
+        let unknown = Record { statement: "babe".into(), ..r };
+        for id in ["hub-proves", "hub-proves-mock", "hub-proves-mock-bls12-381"] {
+            assert!(unknown.build(&statement(id), &OneLinkLayer).is_err(), "{id}");
+        }
+        old.as_object_mut().unwrap().remove("statement");
+        assert!(serde_json::from_value::<Record>(old).is_err());
+    }
+
+    fn values_of_one_curve_are_refused_under_the_other(suite: Suite, other: Suite) {
+        let journal = [7u8; 68];
+        let g = Garbler::new(&Seed::from_label("alice"), 2, 1, &Kind::Mock(suite), &journal);
+        let dealing = dealing_to_hex(g.dealing());
+        dealing_from_hex(suite, &dealing, 1).unwrap();
+        assert!(dealing_from_hex(other, &dealing, 1).is_err());
+        let opened = OpenedHex::of(&g.open(&[1]).unwrap()[0]);
+        opened.read(suite).unwrap();
+        assert!(opened.read(other).is_err());
+        let instance = g.instance(1).to_bytes();
+        assert_eq!(Instance::from_bytes(suite, &instance).map(|i| i.suite()), Some(suite));
+        assert_eq!(Instance::from_bytes(other, &instance), None);
+        let proof = mock_prove(suite, &journal);
+        assert_eq!(proof_from_bytes(other, &proof_to_bytes(&proof)), None);
+        assert!(!Kind::Mock(other).verify(&journal, &proof));
+        let (pi2, pi3) = pi23_to_bytes(&proof);
+        let bits = proof.pi1_bits();
+        let on_chain = Asserted { digits: lichen_babe::setup::digits(&bits), bits, signed: Signed::Lamport(vec![]) };
+        assert_eq!(on_chain.proof(other, &pi2, &pi3), None);
+        assert_eq!(on_chain.answered_on(Some(mock_prove(other, &journal))), None);
+    }
+
+    #[test]
+    fn bn254_values_are_refused_under_bls12_381() {
+        values_of_one_curve_are_refused_under_the_other(Suite::Bn254, Suite::Bls12_381);
+    }
+
+    #[test]
+    fn bls12_381_values_are_refused_under_bn254() {
+        values_of_one_curve_are_refused_under_the_other(Suite::Bls12_381, Suite::Bn254);
     }
 }

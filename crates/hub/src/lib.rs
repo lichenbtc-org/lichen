@@ -123,7 +123,8 @@ struct Pending {
 /// The largest request body (an opening request with all its keys is a
 /// few hundred kilobytes).
 const MAX_BODY: usize = 8 << 20;
-/// The largest instance uploaded (a garbled circuit is about 24 MB).
+/// The largest instance uploaded (one is 25,024,328 bytes on BN254,
+/// 65,644,360 on BLS12-381).
 const MAX_INSTANCE: usize = 64 << 20;
 /// A pending offer is replaced by a new request for its contract only
 /// this long after it was made.

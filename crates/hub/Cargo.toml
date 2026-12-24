@@ -19,6 +19,4 @@ lichen-btc.workspace = true
 lichen-wots.workspace = true
 lichen-babe.workspace = true
 rand_chacha = "0.3"
-ark-bn254 = "0.5"
-ark-groth16 = { version = "0.5", default-features = false, features = ["std"] }
 rand_core = "0.6"

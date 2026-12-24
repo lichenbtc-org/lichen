@@ -45,7 +45,7 @@ impl<L: WalletL2> Wallet<L> {
         let setup: HpSetup = hub_call(&format!("{hub}/hp/setup"), Some(serde_json::to_string(&HpSetupRequest { cid, deposit, unit, l2: asked.clone(), wots: true })?), false)?;
         ensure!(setup.cid == cid && setup.unit == unit && setup.deposit == deposit, "the setup is for another contract, unit or deposit");
         L::check_setup(self, chain, &setup, &asked)?;
-        check_setup(&setup)?;
+        check_setup(&setup, statement.suite())?;
         let (n, m) = (setup.n, setup.m);
         // the network's, never another: her dealing doesn't bind N, so a
         // resumed opening with another would solve for it with the first
@@ -77,7 +77,7 @@ impl<L: WalletL2> Wallet<L> {
             let body = Counted { inner: std::io::Cursor::new(&bytes), sent: 0, told: 0, tell: &|sent| self.opened_step(crate::Opening::Uploading { sent: before + sent, total }) };
             lichen_proto::http::slow().post(&format!("{hub}/hp/instance/{cid}/{i}")).set("Content-Length", &len.to_string()).send(body).with_context(|| format!("uploading kept instance {i}"))?;
             self.opened_step(crate::Opening::Uploading { sent: before + len, total });
-            hmsg.push(inst.hmsg);
+            hmsg.push(inst.hmsg());
         }
         Ok(HpOpening { request: HpRequest { hp_opened: opened }, setup, keys, journal: journal_hash, kept: k, hmsg, garbler: g })
     }
