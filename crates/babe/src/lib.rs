@@ -157,6 +157,16 @@ mod tests {
             assert!(!bad.has_shape());
             assert!(crate::setup::Instance::from_bytes(&bad.to_bytes()).is_none());
         }
+        // A count of field elements it does not hold, refused before
+        // anything is allocated for them.
+        for count in [1, 1 << 50, u64::MAX] {
+            let empty = [[0; 24].as_slice(), &count.to_le_bytes()].concat();
+            assert!(crate::setup::Instance::from_bytes(&empty).is_none());
+        }
+        let mut lying = bytes.clone();
+        let count = 8 + 16 * made[1].0.gc.ands.len() + 16;
+        lying[count..count + 8].copy_from_slice(&(1u64 << 50).to_le_bytes());
+        assert!(crate::setup::Instance::from_bytes(&lying).is_none());
         // the kept instances, as committed
         for k in &kept {
             assert_eq!(made[*k as usize - 1].0.commitment(), commitments[*k as usize - 1]);
