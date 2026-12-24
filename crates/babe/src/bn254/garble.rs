@@ -231,7 +231,11 @@ pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bn254::field::bits;
     use crate::bn254::gadget::input;
+    use crate::bn254::proof::{mock, mock_prove, pi1_from_bits, pi23_to_bytes, proof_of, verify};
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
     use ark_ec::AffineRepr;
     use std::time::Instant;
 
@@ -278,5 +282,45 @@ mod tests {
         let mut labels = ek.encode(&x);
         labels[3] ^= 1;
         assert_ne!(evaluate(&gc, &x, &labels), pi * r);
+    }
+
+    /// A recorded disagreement, BN254's own and kept as it is (BLS12-381 has
+    /// it too), listed for the audit: on bits that are no canonical point of
+    /// the curve the gates compute r·g, while natively (0, 0) reads as the
+    /// identity and the others as nothing.
+    #[test]
+    fn a_recorded_disagreement_kept_from_bn254_for_the_audit_no_point_reads_as_none_or_identity_and_garbles_as_g() {
+        let journal = [7u8; 68];
+        let proof = mock_prove(&journal);
+        let (b, c) = pi23_to_bytes(&proof);
+        let rng = &mut ChaCha20Rng::seed_from_u64(24);
+        let r = Fr::rand(rng);
+        let (gc, ek) = garble(r, rng);
+        let eval = |bits: &[bool]| evaluate(&gc, bits, &ek.encode(bits));
+        let r_g = G1Affine::generator() * r;
+
+        let zeros = vec![false; 2 * BITS];
+        assert_eq!(pi1_from_bits(&zeros), Some(G1Affine::zero()));
+        let read = proof_of(&zeros, &b, &c).unwrap();
+        assert_eq!(read, ark_groth16::Proof { a: G1Affine::zero(), ..proof.clone() });
+        assert!(!verify(&mock(&journal), &read));
+        assert_eq!(eval(&zeros), r_g);
+
+        let above = |n: u64| {
+            let mut v = Fq::MODULUS;
+            assert!(!v.add_with_carry(&n.into()));
+            v.to_bits_le()[..BITS].to_vec()
+        };
+        let g = G1Affine::generator();
+        for (what, x, y) in [
+            ("x = p", above(0), bits(Fq::from(2u64))),
+            ("x = p + 1, −g mod p", above(1), bits((-g).y)),
+            ("canonical, off the curve", bits(g.x), bits(g.y + Fq::from(1u64))),
+        ] {
+            let bits = [x, y].concat();
+            assert_eq!(pi1_from_bits(&bits), None, "{what}");
+            assert_eq!(proof_of(&bits, &b, &c), None, "{what}");
+            assert_eq!(eval(&bits), r_g, "{what}");
+        }
     }
 }

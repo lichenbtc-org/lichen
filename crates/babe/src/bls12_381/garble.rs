@@ -445,4 +445,93 @@ mod tests {
         assert!(!instance.has_shape());
         assert!(setup::Instance::from_bytes(&instance.to_bytes()).is_none());
     }
+
+    /// A recorded disagreement, kept from BN254 and listed for the audit: on
+    /// bits that are no canonical point of the curve the gates compute r·g,
+    /// while natively (0, 0) reads as the identity and the others as nothing.
+    #[test]
+    fn a_recorded_disagreement_kept_from_bn254_for_the_audit_no_point_reads_as_none_or_identity_and_garbles_as_g() {
+        let journal = [7u8; 68];
+        let proof = mock_prove(&journal);
+        let (b, c) = pi23_to_bytes(&proof);
+        let rng = &mut ChaCha20Rng::seed_from_u64(24);
+        let r = Fr::rand(rng);
+        let (gc, ek) = garble(r, rng);
+        let eval = |bits: &[bool]| evaluate(&gc, bits, &ek.encode(bits));
+        let r_g = G1Affine::generator() * r;
+
+        let zeros = vec![false; 2 * field::BITS];
+        assert_eq!(pi1_from_bits(&zeros), Some(G1Affine::zero()));
+        let read = proof_of(&zeros, &b, &c).unwrap();
+        assert_eq!(read, ark_groth16::Proof { a: G1Affine::zero(), ..proof.clone() });
+        assert!(!verify(&mock(&journal), &read));
+        assert_eq!(eval(&zeros), r_g);
+
+        let above = |n: u64| {
+            let mut v = Fq::MODULUS;
+            assert!(!v.add_with_carry(&n.into()));
+            v.to_bits_le()[..field::BITS].to_vec()
+        };
+        let (zero, two, g) = (field::bits(Fq::from(0u64)), field::bits(Fq::from(2u64)), G1Affine::generator());
+        for (what, x, y) in [
+            ("x = p, (0, 2) mod p", above(0), two),
+            ("x = p + 1", above(1), field::bits(g.y)),
+            ("y = p + 2, (0, 2) mod p", zero, above(2)),
+            ("canonical, off the curve", field::bits(g.x), field::bits(g.y + Fq::from(1u64))),
+        ] {
+            let bits = [x, y].concat();
+            assert_eq!(pi1_from_bits(&bits), None, "{what}");
+            assert_eq!(proof_of(&bits, &b, &c), None, "{what}");
+            assert_eq!(eval(&bits), r_g, "{what}");
+        }
+    }
+
+    /// `p` times `k` by double-and-add: arkworks' projective multiplication
+    /// (GLV) is right in G1 only.
+    fn times(p: G1Affine, k: &[u64]) -> G1Affine {
+        p.mul_bigint(k).into_affine()
+    }
+
+    /// `h_eff·r` kills the whole curve, so `g1_part` is the G1 half of a
+    /// point's one split into G1 and cofactor parts, and the gates compute on
+    /// it, whatever small order the other half has.
+    #[test]
+    fn the_gates_drop_every_cofactor_component() {
+        let rng = &mut ChaCha20Rng::seed_from_u64(23);
+        let order = Fr::MODULUS;
+        for _ in 0..64 {
+            let p = sample_point(rng).into_affine();
+            assert!(times(times(p, &[H_EFF]), order.as_ref()).is_zero());
+            let part = g1_part(&p);
+            assert!(part.is_on_curve() && times(part, order.as_ref()).is_zero());
+            let cofactor = (p - part).into_affine();
+            assert!(!cofactor.is_zero() && times(cofactor, &[H_EFF]).is_zero());
+        }
+
+        let mut components = Vec::new();
+        for q in [3, 11, 10177, 859267, 52437899] {
+            assert_eq!(H_EFF % q, 0);
+            let t = loop {
+                let t = times(times(sample_point(rng).into_affine(), order.as_ref()), &[H_EFF / q]);
+                if !t.is_zero() {
+                    break t;
+                }
+            };
+            assert!(times(t, &[q]).is_zero());
+            components.push(t);
+        }
+        components.push(times(sample_point(rng).into_affine(), order.as_ref()));
+
+        let r = Fr::rand(rng);
+        let (gc, ek) = garble(r, rng);
+        let g: G1Affine = G1Projective::rand(rng).into();
+        for t in components {
+            assert!(!t.is_zero());
+            let p = (g + t).into_affine();
+            assert!(!p.is_in_correct_subgroup_assuming_on_curve());
+            assert_eq!(g1_part(&p), g);
+            let bits = input(&p);
+            assert_eq!(evaluate(&gc, &bits, &ek.encode(&bits)), g1_part(&p) * r);
+        }
+    }
 }
