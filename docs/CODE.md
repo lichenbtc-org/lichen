@@ -27,8 +27,8 @@ fetches at the commit `Cargo.lock` pins. The design is
 | `hub` | the hub's library: opens contracts, pays withdrawals (the fold), defaults contracts at `T_close`, plays every dispute's tail; its HTTP API (`GET /info`, the opening, `/withdraw`), with the L2's routes beside them; the L2's hooks (`l2`: `HubL2`, `Ctx`) |
 | `wallet` | the wallet's library: a key and its contracts with the hub (the opening, the cooperative withdrawal, the exit), the dispute's engine (`engine`), the L2's hooks (`l2`: `WalletL2`) |
 
-BLS12-381 is experimental, and its garbled circuit checks no subgroup:
-a posted π1 counts as its G1 part ([BLS12_381.md](BLS12_381.md)).
+On BLS12-381 the garbled circuit takes any point of the curve: a posted
+π1 counts as its G1 part ([BLS12_381.md](BLS12_381.md)).
 
 ## A contract
 
