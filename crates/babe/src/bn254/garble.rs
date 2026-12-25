@@ -1,7 +1,7 @@
 //! BABE's garbled circuit for `π ↦ r·π` (§5.6, Construction 2), `r`
 //! hard-coded.
 //!
-//! - **The Boolean part** ([`crate::gadget`]), garbled privacy-free
+//! - **The Boolean part** ([`crate::bn254::gadget`]), garbled privacy-free
 //!   (π is public, Lamport-signed on chain): free XOR and NOT, one
 //!   ciphertext an AND (Zahur, Rosulek, Evans 2015, privacy-free half
 //!   gates). The evaluator knows every wire's value; only the labels are
@@ -26,8 +26,8 @@ use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField, UniformRand, Zero};
 use ark_std::rand::Rng;
 
 use crate::circuit::Gate;
-use crate::field::BITS;
-use crate::gadget::{circuit, BLOCKS, OUTPUTS};
+use crate::bn254::field::BITS;
+use crate::bn254::gadget::{circuit, BLOCKS, OUTPUTS};
 
 pub type Label = u128;
 
@@ -50,6 +50,7 @@ pub struct Encoding(pub Vec<[Label; 2]>);
 
 impl Encoding {
     /// The labels of `input`: what the garbler reveals for it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn encode(&self, input: &[bool]) -> Vec<Label> {
         self.0.iter().zip(input).map(|(l, b)| l[*b as usize]).collect()
     }
@@ -178,7 +179,7 @@ pub fn garble<R: Rng>(r: Fr, rng: &mut R) -> (Garbled, Encoding) {
     (Garbled { ands, dre, constant }, ek)
 }
 
-/// Evaluates on `input` (π's bits, [`crate::gadget::input`]) and its
+/// Evaluates on `input` (π's bits, [`crate::bn254::gadget::input`]) and its
 /// labels: `r·π`, or `r·g` if π isn't a point.
 pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective {
     let c = circuit();
@@ -230,7 +231,11 @@ pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gadget::input;
+    use crate::bn254::field::bits;
+    use crate::bn254::gadget::input;
+    use crate::bn254::proof::{mock, mock_prove, pi1_from_bits, pi23_to_bytes, proof_of, verify};
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
     use ark_ec::AffineRepr;
     use std::time::Instant;
 
@@ -277,5 +282,44 @@ mod tests {
         let mut labels = ek.encode(&x);
         labels[3] ^= 1;
         assert_ne!(evaluate(&gc, &x, &labels), pi * r);
+    }
+
+    /// On bits that are no canonical point of the curve the gates compute
+    /// r·g, while natively (0, 0) reads as the identity and the others as
+    /// nothing.
+    #[test]
+    fn bits_of_no_point_garble_as_g_and_read_as_none_or_the_identity() {
+        let journal = [7u8; 68];
+        let proof = mock_prove(&journal);
+        let (b, c) = pi23_to_bytes(&proof);
+        let rng = &mut ChaCha20Rng::seed_from_u64(24);
+        let r = Fr::rand(rng);
+        let (gc, ek) = garble(r, rng);
+        let eval = |bits: &[bool]| evaluate(&gc, bits, &ek.encode(bits));
+        let r_g = G1Affine::generator() * r;
+
+        let zeros = vec![false; 2 * BITS];
+        assert_eq!(pi1_from_bits(&zeros), Some(G1Affine::zero()));
+        let read = proof_of(&zeros, &b, &c).unwrap();
+        assert_eq!(read, ark_groth16::Proof { a: G1Affine::zero(), ..proof.clone() });
+        assert!(!verify(&mock(&journal), &read));
+        assert_eq!(eval(&zeros), r_g);
+
+        let above = |n: u64| {
+            let mut v = Fq::MODULUS;
+            assert!(!v.add_with_carry(&n.into()));
+            v.to_bits_le()[..BITS].to_vec()
+        };
+        let g = G1Affine::generator();
+        for (what, x, y) in [
+            ("x = p", above(0), bits(Fq::from(2u64))),
+            ("x = p + 1, −g mod p", above(1), bits((-g).y)),
+            ("canonical, off the curve", bits(g.x), bits(g.y + Fq::from(1u64))),
+        ] {
+            let bits = [x, y].concat();
+            assert_eq!(pi1_from_bits(&bits), None, "{what}");
+            assert_eq!(proof_of(&bits, &b, &c), None, "{what}");
+            assert_eq!(eval(&bits), r_g, "{what}");
+        }
     }
 }

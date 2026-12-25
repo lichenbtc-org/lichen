@@ -48,8 +48,9 @@ use lichen_btc::tx::Timelock;
 use lichen_contract::{Core, ContractCtx, Presign, Role, POST_CSV};
 use lichen_wots::{Chain, WotsExt, WotsPublic, WotsPublicOf};
 
-use crate::reveal::{read_wots, wots_digits, wots_params, wots_reveal_verify, LamportPub, Preimage};
-use crate::setup::{Hash, DIGITS, VALUES};
+use crate::reveal::{read_wots, wots_assert_verify, wots_digits, wots_reveal_verify, LamportPub, Preimage};
+use crate::setup::{Hash, VALUES};
+use crate::Suite;
 
 /// BABE's tail windows, relative, in blocks: `Δ2` for her challenge, `Δ1`
 /// for the hub's answer.
@@ -59,8 +60,8 @@ pub struct Windows {
     pub delta1: u16,
 }
 
-/// How the hub signs π1's 254 two-bit digits in `assert`. A graph made
-/// before this choice existed is `Lamport`.
+/// How the hub signs π1's two-bit digits ([`Suite::digits`] of them) in
+/// `assert`. A graph made before this choice existed is `Lamport`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Pi1 {
     /// A one-time Lamport key (a preimage a digit).
@@ -71,14 +72,24 @@ pub enum Pi1 {
 }
 
 impl Pi1 {
+    /// The suite whose π1 this key signs, if it is exactly one's: a
+    /// Lamport row a digit, or the parameters of its Winternitz key.
+    pub fn suite(&self) -> Option<Suite> {
+        match self {
+            Pi1::Lamport(key) => [Suite::Bn254, Suite::Bls12_381].into_iter().find(|s| key.0.len() == s.digits()),
+            Pi1::Wots(pk) => Suite::of_wots(pk.params).filter(|_| pk.digits.len() == pk.params.total_digits() as usize),
+        }
+    }
+
     /// π1's digits from `assert`'s arguments (consumption order, below
     /// both signatures), as its leaf reads them: None where the leaf would
     /// fail. A Winternitz signature is read as the script does
     /// ([`crate::reveal::script_digit`]), so a re-encoded digit reads the
     /// same.
     pub fn read(&self, args: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let suite = self.suite()?;
         match self {
-            Pi1::Lamport(key) => Graph::read_assert(args)?.iter().enumerate().map(|(d, a)| key.read(d, a)).collect(),
+            Pi1::Lamport(key) => Graph::read_assert(suite, args)?.iter().enumerate().map(|(d, a)| key.read(d, a)).collect(),
             Pi1::Wots(pk) => Some(wots_digits(&read_wots(pk, args)?)),
         }
     }
@@ -211,11 +222,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn new(front: Box<dyn Front>, tail: Tail) -> Result<Graph> {
-        let signs_pi1 = match &tail.pi1 {
-            Pi1::Lamport(key) => key.0.len() == DIGITS,
-            Pi1::Wots(pk) => pk.params == wots_params() && pk.digits.len() == pk.params.total_digits() as usize,
-        };
-        ensure!(signs_pi1 && tail.adaptor.len() == DIGITS, "a π1 key covering its digits, and an adaptor key set per digit");
+        ensure!(tail.pi1.suite().is_some_and(|s| tail.adaptor.len() == s.digits()), "a π1 key covering its digits, and an adaptor key set per digit");
         ensure!(!tail.hmsg.is_empty(), "a kept instance at least");
         ensure!(tail.windows.delta1 > POST_CSV && tail.windows.delta2 > POST_CSV, "each window longer than a post's lock");
         let g = Graph { front, tail };
@@ -248,13 +255,13 @@ impl Graph {
     /// txid the same, and so have her challenge a true assertion; nor does
     /// the chain have to carry what a hub withholding them could as well
     /// post false. She challenges an assertion she has no valid proof of.
-    /// A Winternitz signature is verified with its checksum, and its message
-    /// digits dropped.
+    /// A Winternitz signature is verified with its checksum and its padding,
+    /// as `challenge_assert` requires of its copy, and its digits dropped.
     fn assert_leaf(&self) -> Leaf {
         let (b, tl) = signed(&self.ctx(), after(POST_CSV));
         let b = match &self.tail.pi1 {
             Pi1::Lamport(key) => key.verify(b),
-            Pi1::Wots(pk) => verify_drop(b, pk),
+            Pi1::Wots(pk) => wots_assert_verify(b, pk),
         };
         ok_leaf("assert", b, tl)
     }
@@ -292,6 +299,7 @@ impl Graph {
     fn chain(&self) -> Result<Vec<(String, Role, Vec<Vec<u8>>, Vec<TxOut>, TapTree, String, Payout)>> {
         let links = self.front.links()?;
         let ctx = self.ctx();
+        let digits = self.tail.pi1.suite().context("π1's key is of no suite")?.digits();
         let mut out = vec![];
         for (k, l) in links.iter().enumerate() {
             let next = match links.get(k + 1) {
@@ -307,13 +315,13 @@ impl Graph {
         // to pay for.
         let wots_sig = |pk: &WotsPublic| -> Vec<Vec<u8>> { (0..pk.params.total_digits()).flat_map(|_| [vec![0u8; 1], vec![0u8; 20]]).collect() };
         let assert_shape = match &self.tail.pi1 {
-            Pi1::Lamport(_) => vec![vec![0u8; 20]; DIGITS],
+            Pi1::Lamport(_) => vec![vec![0u8; 20]; digits],
             Pi1::Wots(pk) => wots_sig(pk),
         };
         out.push(("assert".into(), Role::Hub, assert_shape, vec![], self.asserted()?, "success".into(), self.front.success()));
-        let reveal = (0..DIGITS).map(|_| vec![0u8; 64]);
+        let reveal = (0..digits).map(|_| vec![0u8; 64]);
         let challenge_shape = match &self.tail.pi1 {
-            Pi1::Lamport(_) => (0..DIGITS).flat_map(|_| [vec![0u8; 20], vec![0u8; 64]]).collect(),
+            Pi1::Lamport(_) => (0..digits).flat_map(|_| [vec![0u8; 20], vec![0u8; 64]]).collect(),
             Pi1::Wots(pk) => wots_sig(pk).into_iter().chain(reveal).collect(),
         };
         out.push(("challenge_assert".into(), Role::User, challenge_shape, vec![], self.challenged()?, "failure".into(), Payout::User));
@@ -394,8 +402,8 @@ impl Graph {
     /// Read a Lamport `assert`'s arguments (consumption order, below both
     /// signatures): π1's preimages. For π1's digits under either key,
     /// [`Pi1::read`].
-    pub fn read_assert(args: &[Vec<u8>]) -> Option<&[Vec<u8>]> {
-        (args.len() == DIGITS).then_some(args)
+    pub fn read_assert(suite: Suite, args: &[Vec<u8>]) -> Option<&[Vec<u8>]> {
+        (args.len() == suite.digits()).then_some(args)
     }
     /// `challenge_assert`'s: the reveal ([`crate::reveal::reveal_args`], or
     /// [`crate::reveal::reveal_args_wots`] under [`Pi1::Wots`]).
@@ -428,25 +436,33 @@ mod tests {
         wire.into_iter().rev().collect()
     }
 
-    #[test]
-    fn assert_carries_pi1s_preimages_alone() {
-        let preimages: Vec<Preimage> = (0..DIGITS).map(|i| [i as u8; 20]).collect();
+    fn assert_carries_pi1s_preimages_alone(suite: Suite) {
+        let preimages: Vec<Preimage> = (0..suite.digits()).map(|i| [i as u8; 20]).collect();
         let args = args(Graph::assert_wire(&preimages));
-        assert_eq!(Graph::read_assert(&args).unwrap(), preimages.iter().map(|p| p.to_vec()).collect::<Vec<_>>());
+        assert_eq!(Graph::read_assert(suite, &args).unwrap(), preimages.iter().map(|p| p.to_vec()).collect::<Vec<_>>());
         // π2 and π3 beside them, as `assert` carried them before: refused.
         let with_pair: Vec<Vec<u8>> = args.into_iter().chain([vec![2u8; 64], vec![3u8; 32]]).collect();
-        assert!(Graph::read_assert(&with_pair).is_none());
-    }
-
-    fn keys() -> (crate::reveal::LamportKey, crate::reveal::WotsKey) {
-        let seed = lichen_btc::keys::Seed::from_label("hub");
-        (crate::reveal::LamportKey::new(&seed, DIGITS), crate::reveal::WotsKey::new(&seed))
+        assert!(Graph::read_assert(suite, &with_pair).is_none());
     }
 
     #[test]
-    fn pi1_reads_its_digits_under_either_key() {
-        let (lamport, wots) = keys();
-        let digits: Vec<u8> = (0..DIGITS).map(|i| (i % 4) as u8).collect();
+    fn assert_carries_pi1s_preimages_alone_on_bn254() {
+        assert_carries_pi1s_preimages_alone(Suite::Bn254);
+    }
+
+    #[test]
+    fn assert_carries_pi1s_preimages_alone_on_bls12_381() {
+        assert_carries_pi1s_preimages_alone(Suite::Bls12_381);
+    }
+
+    fn keys(suite: Suite) -> (crate::reveal::LamportKey, crate::reveal::WotsKey) {
+        let seed = lichen_btc::keys::Seed::from_label("hub");
+        (crate::reveal::LamportKey::new(&seed, suite.digits()), crate::reveal::WotsKey::new(suite, &seed))
+    }
+
+    fn pi1_reads_its_digits_under_either_key(suite: Suite) {
+        let (lamport, wots) = keys(suite);
+        let digits: Vec<u8> = (0..suite.digits()).map(|i| (i % 4) as u8).collect();
         let plain = args(Graph::assert_wire(&lamport.sign(&digits)));
         let key = lamport.public();
         assert_eq!(Pi1::Lamport(key).read(&plain), Some(digits.clone()));
@@ -457,12 +473,33 @@ mod tests {
     }
 
     #[test]
-    fn pi1_round_trips_as_text() {
-        let (lamport, wots) = keys();
+    fn pi1_reads_its_digits_under_either_key_on_bn254() {
+        pi1_reads_its_digits_under_either_key(Suite::Bn254);
+    }
+
+    #[test]
+    fn pi1_reads_its_digits_under_either_key_on_bls12_381() {
+        pi1_reads_its_digits_under_either_key(Suite::Bls12_381);
+    }
+
+    fn pi1_round_trips_as_text(suite: Suite, message_digits: u32) {
+        let (lamport, wots) = keys(suite);
         for pi1 in [Pi1::Lamport(lamport.public()), Pi1::Wots(wots.public())] {
+            assert_eq!(pi1.suite(), Some(suite));
             let text = serde_json::to_string(&pi1).unwrap();
             assert_eq!(serde_json::from_str::<Pi1>(&text).unwrap(), pi1);
         }
-        assert!(serde_json::to_string(&Pi1::Wots(wots.public())).unwrap().starts_with(r#"{"Wots":{"params":{"message_digits":128,"checksum_digits":3},"digits":["#));
+        let wots_text = format!(r#"{{"Wots":{{"params":{{"message_digits":{message_digits},"checksum_digits":3}},"digits":["#);
+        assert!(serde_json::to_string(&Pi1::Wots(wots.public())).unwrap().starts_with(&wots_text));
+    }
+
+    #[test]
+    fn pi1_round_trips_as_text_on_bn254() {
+        pi1_round_trips_as_text(Suite::Bn254, 128);
+    }
+
+    #[test]
+    fn pi1_round_trips_as_text_on_bls12_381() {
+        pi1_round_trips_as_text(Suite::Bls12_381, 192);
     }
 }

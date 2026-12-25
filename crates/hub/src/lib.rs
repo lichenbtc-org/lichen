@@ -120,10 +120,13 @@ struct Pending {
     made: std::time::Instant,
 }
 
-/// The largest request body (an opening request with all its keys is a
-/// few hundred kilobytes).
+/// The largest request body. An opening's two large ones, at (N, M) =
+/// (78, 10), are the commitment with its dealing, about 4.6 MB on BN254
+/// and 6.9 MB on BLS12-381, and the opening request with its opened
+/// instances' shares, about 4.4 and 6.6 MB.
 const MAX_BODY: usize = 8 << 20;
-/// The largest instance uploaded (a garbled circuit is about 24 MB).
+/// The largest instance uploaded (one is 25,024,328 bytes on BN254,
+/// 65,644,392 on BLS12-381).
 const MAX_INSTANCE: usize = 64 << 20;
 /// A pending offer is replaced by a new request for its contract only
 /// this long after it was made.

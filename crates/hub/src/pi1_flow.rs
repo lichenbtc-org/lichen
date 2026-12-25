@@ -6,8 +6,9 @@
 
 use lichen_babe::graph::{link_leaf, Front, FrontLink, Graph, Payout, Pi1, Windows};
 use lichen_babe::reveal::{complete, points};
-use lichen_babe::setup::{Secret, DIGITS};
+use lichen_babe::setup::Secret;
 use lichen_babe::vsss::deal;
+use lichen_babe::Suite;
 use lichen_btc::bitcoin::{Amount, OutPoint, TxOut};
 use lichen_btc::keys::Seed;
 use lichen_btc::regtest::Regtest;
@@ -58,10 +59,10 @@ impl Front for OneLink {
 
 /// The setup the hub answers a request with (`wots` as asked), its keys
 /// checked as the wallet checks them.
-fn setup(seed: &str, wots: bool) -> HpSetup {
-    let (lamport, wots) = pi1_keys(seed, 1, wots);
-    let s = HpSetup { cid: 1, n: 4, m: 2, unit: 1_000, deposit: OutPoint::null(), lamport, wots, adaptor: hub_adaptor(seed, 1).public(), l2: serde_json::Value::Null };
-    check_setup(&s).unwrap();
+fn setup(suite: Suite, seed: &str, wots: bool) -> HpSetup {
+    let (lamport, wots) = pi1_keys(suite, seed, 1, wots);
+    let s = HpSetup { cid: 1, n: 4, m: 2, unit: 1_000, deposit: OutPoint::null(), lamport, wots, adaptor: hub_adaptor(suite, seed, 1).public(), l2: serde_json::Value::Null };
+    check_setup(&s, suite).unwrap();
     s
 }
 
@@ -82,7 +83,7 @@ fn keys(s: HpSetup) -> HpKeys {
 }
 
 /// The dispute from the setup to the extraction, `wots` as the user asked.
-fn dispute(wots: bool) -> (u64, u64) {
+fn dispute(suite: Suite, wots: bool) -> (u64, u64) {
     let seed = "hub/seed";
     let rt = Regtest::start_standard().unwrap();
     let rng = &mut ChaCha20Rng::seed_from_u64(7);
@@ -91,7 +92,7 @@ fn dispute(wots: bool) -> (u64, u64) {
     let terms =
         Terms { id: 1, unit: Amount::from_sat(1_000), bits: 10, low_bits: 0, deposit: 400, t_close: 100_000, reserve_alice: Amount::from_sat(20_000), reserve_hub: Amount::from_sat(100_000), rest: 0, no_equiv: false };
     let front = OneLink { terms, params: ContractParams::regtest(Amount::ZERO), pubs: [alice.public(), hub.public()] };
-    let keys = keys(setup(seed, wots));
+    let keys = keys(setup(suite, seed, wots));
     assert_eq!(matches!(keys.pi1(), Pi1::Wots(_)), wots);
     let g = Graph::new(Box::new(front), keys.tail()).unwrap();
     let (funded, _) = rt.fund(&g.tree().unwrap().script_pubkey(), g.value()).unwrap();
@@ -102,16 +103,16 @@ fn dispute(wots: bool) -> (u64, u64) {
     };
 
     // her dealing, and the hub's pre-signatures on challenge_assert
-    let (dealer, dealing) = deal(DIGITS, 2, rng);
+    let (dealer, dealing) = deal(suite.digits(), 2, rng);
     let msg = Graph::link_sighash(&set, "challenge_assert").unwrap();
-    let akeys = hub_adaptor(seed, 1);
+    let akeys = hub_adaptor(suite, seed, 1);
     let presigs = akeys.presign(&msg, &points(&dealing));
-    let digits: Vec<u8> = (0..DIGITS).map(|_| (rng.next_u32() % 4) as u8).collect();
+    let digits: Vec<u8> = (0..suite.digits()).map(|_| (rng.next_u32() % 4) as u8).collect();
     rt.mine(6).unwrap();
     rt.send_and_confirm(&tx("request", vec![])).unwrap();
 
     // the hub asserts under the contract's key
-    let assert_tx = tx("assert", assert_wire(seed, 1, &g.tail.pi1, &digits));
+    let assert_tx = tx("assert", assert_wire(suite, seed, 1, &g.tail.pi1, &digits));
     let assert_vsize = rt.test_accept(&assert_tx).unwrap();
     let (assert_id, _) = rt.send_and_confirm(&assert_tx).unwrap();
 
@@ -129,19 +130,37 @@ fn dispute(wots: bool) -> (u64, u64) {
     (assert_vsize, challenge_vsize)
 }
 
+fn a_dispute_under_each_key(suite: Suite) {
+    let lamport = dispute(suite, false);
+    let wots = dispute(suite, true);
+    println!("{suite:?} assert, challenge_assert: Lamport {lamport:?} vB, Winternitz {wots:?} vB");
+    assert!(wots.0 < lamport.0 && wots.1 < lamport.1);
+}
+
 #[test]
 fn a_dispute_under_each_key_of_pi1() {
-    let lamport = dispute(false);
-    let wots = dispute(true);
-    println!("assert, challenge_assert: Lamport {lamport:?} vB, Winternitz {wots:?} vB");
-    assert!(wots.0 < lamport.0 && wots.1 < lamport.1);
+    a_dispute_under_each_key(Suite::Bn254);
+}
+
+#[test]
+fn a_dispute_under_each_key_of_pi1_on_bls12_381() {
+    a_dispute_under_each_key(Suite::Bls12_381);
 }
 
 /// The key a setup gives follows the request's flag: a Lamport key of every
 /// digit, or a Winternitz one beside an empty Lamport.
+fn the_key_asked_for(suite: Suite) {
+    let (l, w) = (setup(suite, "s", false), setup(suite, "s", true));
+    assert!(l.lamport.0.len() == suite.digits() && l.wots.is_none());
+    assert!(w.lamport.0.is_empty() && w.wots.is_some());
+}
+
 #[test]
 fn the_setup_gives_the_key_asked_for() {
-    let (l, w) = (setup("s", false), setup("s", true));
-    assert!(l.lamport.0.len() == DIGITS && l.wots.is_none());
-    assert!(w.lamport.0.is_empty() && w.wots.is_some());
+    the_key_asked_for(Suite::Bn254);
+}
+
+#[test]
+fn the_setup_gives_the_key_asked_for_on_bls12_381() {
+    the_key_asked_for(Suite::Bls12_381);
 }

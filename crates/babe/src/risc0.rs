@@ -23,7 +23,7 @@ pub fn public_inputs(image_id: &[u8; 32], journal: &[u8]) -> [Fr; 5] {
 
 /// A proof from RISC Zero's Groth16 seal, as `lichen-r0 hp-proof` writes
 /// it (the encoding SP1's shares).
-pub use crate::statement::proof_from_seal;
+pub use crate::bn254::proof::proof_from_seal;
 
 #[cfg(test)]
 mod tests {

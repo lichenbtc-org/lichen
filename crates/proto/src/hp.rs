@@ -29,9 +29,10 @@ use bitcoin::secp256k1::XOnlyPublicKey;
 use bitcoin::Amount;
 use lichen_babe::graph::{Graph, Payout, Windows};
 use lichen_babe::graph::Pi1;
-use lichen_babe::reveal::{extract, extract_wots, wots_params, LamportPub};
-use lichen_babe::setup::{Hash, DIGITS, VALUES};
+use lichen_babe::reveal::{extract, extract_wots, LamportPub};
+use lichen_babe::setup::{Hash, VALUES};
 use lichen_babe::statement::Kind;
+use lichen_babe::Suite;
 use lichen_contract::Presign;
 use lichen_wots::WotsPublic;
 use serde::de::DeserializeOwned;
@@ -201,11 +202,22 @@ impl Statement {
     /// The hub's statement's kind: RISC Zero's or SP1's (the L2's guest),
     /// or the mock.
     pub fn hp_kind(&self) -> Result<Kind> {
-        Ok(match self.prover {
+        Ok(self.kind())
+    }
+
+    /// The curve of the statement's contracts: their π1 keys, dealings,
+    /// instances and proofs are its.
+    pub fn suite(&self) -> Suite {
+        self.kind().suite()
+    }
+
+    fn kind(&self) -> Kind {
+        match self.prover {
             crate::Prover::Risc0 => Kind::Risc0(self.image),
             crate::Prover::Sp1 => Kind::Sp1(self.image),
-            crate::Prover::Mock => Kind::Mock,
-        })
+            crate::Prover::Mock => Kind::Mock(Suite::Bn254),
+            crate::Prover::MockBls12_381 => Kind::Mock(Suite::Bls12_381),
+        }
     }
 }
 
@@ -222,15 +234,15 @@ pub fn check_commit(c: &HpCommit, n: u32) -> Result<()> {
     Ok(())
 }
 
-/// The keys of a setup: π1's key, exactly one of a Lamport key of a key a
-/// digit and a Winternitz key (of π1's parameters, the Lamport one empty),
-/// and an adaptor key set per digit.
-pub fn check_setup(s: &HpSetup) -> Result<()> {
+/// The keys of a setup for a statement of `suite`: π1's key, exactly one of
+/// a Lamport key of a key a digit and a Winternitz key (of π1's parameters,
+/// the Lamport one empty), and an adaptor key set per digit.
+pub fn check_setup(s: &HpSetup, suite: Suite) -> Result<()> {
     let pi1 = match &s.wots {
-        None => s.lamport.0.len() == DIGITS,
-        Some(pk) => s.lamport.0.is_empty() && pk.params == wots_params() && pk.digits.len() == pk.params.total_digits() as usize,
+        None => s.lamport.0.len() == suite.digits(),
+        Some(pk) => s.lamport.0.is_empty() && pk.params == suite.wots_params() && pk.digits.len() == pk.params.total_digits() as usize,
     };
-    ensure!(pi1 && s.adaptor.len() == DIGITS, "π1's key (a Lamport one or a Winternitz one, not both) and an adaptor key set per digit of π1");
+    ensure!(pi1 && s.adaptor.len() == suite.digits(), "π1's key (a Lamport one or a Winternitz one, not both) and an adaptor key set per digit of π1");
     ensure!(s.m >= 1 && s.m < s.n, "a cut-and-choose keeping {} of {}", s.m, s.n);
     Ok(())
 }
@@ -293,17 +305,19 @@ mod tests {
     use lichen_babe::reveal::{LamportKey, WotsKey};
     use lichen_btc::keys::Seed;
 
+    const SUITE: Suite = Suite::Bn254;
+
     fn adaptor() -> Vec<[XOnlyPublicKey; VALUES]> {
-        lichen_babe::reveal::AdaptorKeys::new(&Seed::from_label("hub"), DIGITS).public()
+        lichen_babe::reveal::AdaptorKeys::new(&Seed::from_label("hub"), SUITE.digits()).public()
     }
     fn setup(lamport: LamportPub, wots: Option<WotsPublic>) -> HpSetup {
         HpSetup { cid: 1, n: 4, m: 2, unit: 1_000, deposit: bitcoin::OutPoint::null(), lamport, wots, adaptor: adaptor(), l2: serde_json::Value::Null }
     }
     fn lamport() -> LamportPub {
-        LamportKey::new(&Seed::from_label("hub"), DIGITS).public()
+        LamportKey::new(&Seed::from_label("hub"), SUITE.digits()).public()
     }
     fn wots() -> WotsPublic {
-        WotsKey::new(&Seed::from_label("hub")).public()
+        WotsKey::new(SUITE, &Seed::from_label("hub")).public()
     }
     fn keys(s: HpSetup) -> HpKeys {
         HpKeys { hub_lamport: s.lamport, hub_wots: s.wots, hub_adaptor: s.adaptor, n: 4, kept: vec![1, 2], hmsg: vec![[1; 32], [2; 32]], hp_windows: Windows { delta2: 3, delta1: 3 }, deposit: s.deposit, hub_presigs: vec![], l2: serde_json::Value::Null }
@@ -313,18 +327,18 @@ mod tests {
     /// digit, or a Winternitz one of π1's parameters beside an empty Lamport.
     #[test]
     fn a_setup_has_one_key_for_pi1() {
-        check_setup(&setup(lamport(), None)).unwrap();
-        check_setup(&setup(LamportPub(vec![]), Some(wots()))).unwrap();
-        assert!(check_setup(&setup(lamport(), Some(wots()))).is_err(), "both");
-        assert!(check_setup(&setup(LamportPub(vec![]), None)).is_err(), "neither");
-        let short = LamportPub(lamport().0[..DIGITS - 1].to_vec());
-        assert!(check_setup(&setup(short, None)).is_err(), "a Lamport key short of a digit");
+        check_setup(&setup(lamport(), None), SUITE).unwrap();
+        check_setup(&setup(LamportPub(vec![]), Some(wots())), SUITE).unwrap();
+        assert!(check_setup(&setup(lamport(), Some(wots())), SUITE).is_err(), "both");
+        assert!(check_setup(&setup(LamportPub(vec![]), None), SUITE).is_err(), "neither");
+        let short = LamportPub(lamport().0[..SUITE.digits() - 1].to_vec());
+        assert!(check_setup(&setup(short, None), SUITE).is_err(), "a Lamport key short of a digit");
         let mut other = wots();
         other.params = lichen_wots::WotsParams::for_bytes(32);
-        assert!(check_setup(&setup(LamportPub(vec![]), Some(other))).is_err(), "a Winternitz key of other parameters");
+        assert!(check_setup(&setup(LamportPub(vec![]), Some(other)), SUITE).is_err(), "a Winternitz key of other parameters");
         let mut cut = wots();
         cut.digits.pop();
-        assert!(check_setup(&setup(LamportPub(vec![]), Some(cut))).is_err(), "a Winternitz key short of a chain");
+        assert!(check_setup(&setup(LamportPub(vec![]), Some(cut)), SUITE).is_err(), "a Winternitz key short of a chain");
     }
 
     /// What a hub or a wallet of before Winternitz wrote or sends has no
@@ -374,9 +388,24 @@ mod tests {
         assert!(!serde_json::from_value::<HpSetupRequest>(old).unwrap().wots);
         // a hub of before answers a Lamport setup, and the wallet takes it
         let text = serde_json::to_string(&setup(lamport(), None)).unwrap();
-        check_setup(&serde_json::from_str(&text).unwrap()).unwrap();
+        check_setup(&serde_json::from_str(&text).unwrap(), SUITE).unwrap();
         // a Winternitz one carries the key for an old wallet to refuse: its Lamport key is empty
         let w: serde_json::Value = serde_json::to_value(setup(LamportPub(vec![]), Some(wots()))).unwrap();
         assert_eq!(w["lamport"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_setup_of_one_curve_is_refused_under_the_other() {
+        for (made, other) in [(Suite::Bn254, Suite::Bls12_381), (Suite::Bls12_381, Suite::Bn254)] {
+            let seed = Seed::from_label("hub");
+            let adaptor = lichen_babe::reveal::AdaptorKeys::new(&seed, made.digits()).public();
+            let lamport = LamportKey::new(&seed, made.digits()).public();
+            let wots = WotsKey::new(made, &seed).public();
+            for (lamport, wots) in [(lamport, None), (LamportPub(vec![]), Some(wots))] {
+                let s = HpSetup { adaptor: adaptor.clone(), ..setup(lamport, wots) };
+                check_setup(&s, made).unwrap();
+                assert!(check_setup(&s, other).is_err());
+            }
+        }
     }
 }

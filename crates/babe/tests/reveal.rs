@@ -5,8 +5,9 @@
 //! bits a step.
 
 use lichen_babe::reveal::{check_presigs, complete, extract, points, reveal_args, reveal_verify, AdaptorKeys, LamportKey};
-use lichen_babe::setup::{Secret, DIGITS};
+use lichen_babe::setup::Secret;
 use lichen_babe::vsss::{deal, scalar};
+use lichen_babe::Suite;
 use lichen_btc::bitcoin::opcodes::all::*;
 use lichen_btc::bitcoin::script::Builder;
 use lichen_btc::bitcoin::{absolute, Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxOut, Witness};
@@ -36,16 +37,25 @@ fn witness(args: &[Vec<u8>], tree: &TapTree, name: &str) -> Witness {
 }
 
 #[test]
-fn challenge_assert_reveals_the_asserted_secrets() {
+fn challenge_assert_reveals_the_asserted_secrets_on_bn254() {
+    challenge_assert_reveals_the_asserted_secrets(Suite::Bn254);
+}
+
+#[test]
+fn challenge_assert_reveals_the_asserted_secrets_on_bls12_381() {
+    challenge_assert_reveals_the_asserted_secrets(Suite::Bls12_381);
+}
+
+fn challenge_assert_reveals_the_asserted_secrets(suite: Suite) {
     let rt = Regtest::start_standard().unwrap();
     let rng = &mut ChaCha20Rng::seed_from_u64(6);
 
     // setup: the hub deals (N − M = 2 here), Alice makes her keys
-    let (dealer, dealing) = deal(DIGITS, 2, rng);
+    let (dealer, dealing) = deal(suite.digits(), 2, rng);
     let alice = Seed::from_label("alice");
-    let lamport = LamportKey::new(&alice, DIGITS);
+    let lamport = LamportKey::new(&alice, suite.digits());
     let lpub = lamport.public();
-    let akeys = AdaptorKeys::new(&alice, DIGITS);
+    let akeys = AdaptorKeys::new(&alice, suite.digits());
     let hub = Seed::from_label("hub").keypair("challenge");
     let hub_out = ScriptBuf::new_p2tr(SECP256K1, xonly(&hub), None);
 
@@ -67,7 +77,7 @@ fn challenge_assert_reveals_the_asserted_secrets() {
     assert!(check_presigs(&akeys.public(), &msg, &pts, &presigs));
 
     // Alice asserts π1's digits
-    let digits: Vec<u8> = (0..DIGITS).map(|_| (rng.next_u32() % 4) as u8).collect();
+    let digits: Vec<u8> = (0..suite.digits()).map(|_| (rng.next_u32() % 4) as u8).collect();
     let preimages = lamport.sign(&digits);
     assert_tx.input[0].witness = witness(&preimages.iter().map(|p| p.to_vec()).collect::<Vec<_>>(), &assert_tree, "assert");
     let assert_vsize = assert_tx.vsize();
@@ -94,15 +104,19 @@ fn challenge_assert_reveals_the_asserted_secrets() {
     assert!(err.contains("Invalid Schnorr signature"), "{err}");
 
     let args = with_hub(&sigs);
-    assert_eq!(args.len(), 2 * DIGITS + 1, "509 elements, within the 1,000");
+    let elements = match suite {
+        Suite::Bn254 => 509,
+        Suite::Bls12_381 => 763,
+    };
+    assert_eq!(args.len(), elements, "within the 1,000");
     challenge_tx.input[0].witness = witness(&args, &challenge_tree, "challenge");
     let challenge_vsize = challenge_tx.vsize();
     let (challenge_id, _) = rt.send_and_confirm(&challenge_tx).unwrap();
-    println!("assert: {assert_vsize} vB; challenge_assert: {challenge_vsize} vB, leaf {} B", leaf.len());
+    println!("{suite:?}: {} stack elements; assert: {assert_vsize} vB; challenge_assert: {challenge_vsize} vB, leaf {} B", challenge_tx.input[0].witness.len() - 2, leaf.len());
 
     // Alice reads the secrets of the digits she asserted, and only those
     let mined = rt.get_tx(&challenge_id).unwrap();
-    let (got, revealed) = extract(&lpub, &presigs, &witness_args_consumption_order(&mined.input[0].witness)[..2 * DIGITS]).unwrap();
+    let (got, revealed) = extract(&lpub, &presigs, &witness_args_consumption_order(&mined.input[0].witness)[..2 * suite.digits()]).unwrap();
     assert_eq!(got, digits);
     assert_eq!(revealed, secrets);
     for (d, (v, t)) in got.iter().zip(&revealed).enumerate() {
@@ -110,9 +124,9 @@ fn challenge_assert_reveals_the_asserted_secrets() {
     }
 }
 
-/// Tapscript's initial stack: 1,000 elements pass, 1,017 (bit by bit:
-/// a preimage and a signature for each of π1's 508 bits, and the hub's
-/// signature) don't.
+/// Tapscript's initial stack: 1,000 elements pass, 1,017 don't. Bit by bit
+/// (a preimage and a signature for each of π1's bits, and the hub's
+/// signature) would be 1,017 on BN254 and 1,525 on BLS12-381.
 #[test]
 fn the_initial_stack_is_at_most_1000() {
     let rt = Regtest::start_standard().unwrap();

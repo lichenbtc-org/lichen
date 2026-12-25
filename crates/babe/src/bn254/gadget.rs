@@ -11,7 +11,7 @@ use ark_ec::AffineRepr;
 use ark_ff::{BigInteger, PrimeField};
 
 use crate::circuit::{Bit, Builder, Circuit};
-use crate::field::{self, bits, constant, BITS};
+use crate::bn254::field::{self, bits, constant, BITS};
 
 /// The features after the constant: x, y, x², y², xy.
 pub const BLOCKS: usize = 5;
@@ -73,6 +73,8 @@ mod tests {
     use super::*;
     use ark_bn254::G1Projective;
     use ark_ff::{BigInteger, UniformRand};
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
 
     fn expect(p: &G1Affine) -> Vec<bool> {
         features(p).iter().flat_map(|f| bits(*f)).collect()
@@ -103,5 +105,22 @@ mod tests {
         let mut over = input(&-g);
         over[..BITS].copy_from_slice(&x.to_bits_le()[..BITS]);
         assert_eq!(c.eval(&over), expect(&g));
+    }
+
+    #[test]
+    fn every_output_takes_both_values() {
+        let c = circuit();
+        let rng = &mut ChaCha20Rng::seed_from_u64(7);
+        let mut inputs = vec![input(&G1Affine::generator()), input(&G1Affine::identity())];
+        inputs.extend((0..32).map(|_| input(&G1Projective::rand(rng).into())));
+        let mut seen = [vec![false; OUTPUTS], vec![false; OUTPUTS]];
+        for x in &inputs {
+            for (k, b) in c.eval(x).iter().enumerate() {
+                seen[*b as usize][k] = true;
+            }
+        }
+        for k in 0..OUTPUTS {
+            assert!(seen[0][k] && seen[1][k], "output {k} is constant over these inputs");
+        }
     }
 }

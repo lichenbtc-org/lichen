@@ -11,11 +11,13 @@ anyhow.workspace = true
 lichen-risc0.workspace = true
 # SP1's Groth16 key and public inputs
 sp1-verifier.workspace = true
+sp1-verifier-bls12-381.workspace = true
 # the reveal on chain: adaptor signatures, scripts, keys
 lichen-btc.workspace = true
 # the graph, on lichen's contract
 lichen-contract.workspace = true
 lichen-wots.workspace = true
+ark-bls12-381 = "0.5"
 ark-bn254 = "0.5"
 ark-ec = "0.5"
 ark-ff = "0.5"

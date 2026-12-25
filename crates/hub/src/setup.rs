@@ -12,7 +12,8 @@ use anyhow::{ensure, Context, Result};
 use lichen_babe::graph::{Graph, Pi1};
 use lichen_babe::reveal::{AdaptorKeys, LamportKey, LamportPub, WotsKey};
 use lichen_babe::opening::{check, choose};
-use lichen_babe::setup::{Hash, Instance, DIGITS, VALUES};
+use lichen_babe::setup::{Hash, Instance, VALUES};
+use lichen_babe::Suite;
 use lichen_btc::keys::Seed;
 use lichen_proto::hp::{check_commit, HpCommit, HpKept, HpKeys, HpOffer, HpSetup, HpSetupRequest};
 use lichen_proto::setup::{cut_and_choose, dealing_from_hex, Opened};
@@ -28,36 +29,36 @@ pub(crate) fn contract_seed(seed: &str, cid: u32) -> Seed {
 }
 
 /// The hub's Lamport key for π1 in contract `cid`.
-pub(crate) fn hub_lamport(seed: &str, cid: u32) -> LamportKey {
-    LamportKey::new(&contract_seed(seed, cid), DIGITS)
+pub(crate) fn hub_lamport(suite: Suite, seed: &str, cid: u32) -> LamportKey {
+    LamportKey::new(&contract_seed(seed, cid), suite.digits())
 }
 
 /// The hub's Winternitz key for π1 in contract `cid`.
-pub(crate) fn hub_wots(seed: &str, cid: u32) -> WotsKey {
-    WotsKey::new(&contract_seed(seed, cid))
+pub(crate) fn hub_wots(suite: Suite, seed: &str, cid: u32) -> WotsKey {
+    WotsKey::new(suite, &contract_seed(seed, cid))
 }
 
 /// The public key a setup gives for π1: a Winternitz one (the Lamport one
 /// empty) if the user took it, else a Lamport one.
-pub(crate) fn pi1_keys(seed: &str, cid: u32, wots: bool) -> (LamportPub, Option<lichen_wots::WotsPublic>) {
+pub(crate) fn pi1_keys(suite: Suite, seed: &str, cid: u32, wots: bool) -> (LamportPub, Option<lichen_wots::WotsPublic>) {
     match wots {
-        true => (LamportPub(vec![]), Some(hub_wots(seed, cid).public())),
-        false => (hub_lamport(seed, cid).public(), None),
+        true => (LamportPub(vec![]), Some(hub_wots(suite, seed, cid).public())),
+        false => (hub_lamport(suite, seed, cid).public(), None),
     }
 }
 
 /// `assert`'s witness: π1's `digits` signed under the contract's key, the
 /// variant its graph has (`pi1`).
-pub(crate) fn assert_wire(seed: &str, cid: u32, pi1: &Pi1, digits: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn assert_wire(suite: Suite, seed: &str, cid: u32, pi1: &Pi1, digits: &[u8]) -> Vec<Vec<u8>> {
     match pi1 {
-        Pi1::Lamport(_) => Graph::assert_wire(&hub_lamport(seed, cid).sign(digits)),
-        Pi1::Wots(_) => Graph::assert_wire_wots(&hub_wots(seed, cid).sign(digits)),
+        Pi1::Lamport(_) => Graph::assert_wire(&hub_lamport(suite, seed, cid).sign(digits)),
+        Pi1::Wots(_) => Graph::assert_wire_wots(&hub_wots(suite, seed, cid).sign(digits)),
     }
 }
 
 /// The hub's adaptor keys in contract `cid`.
-pub(crate) fn hub_adaptor(seed: &str, cid: u32) -> AdaptorKeys {
-    AdaptorKeys::new(&contract_seed(seed, cid), DIGITS)
+pub(crate) fn hub_adaptor(suite: Suite, seed: &str, cid: u32) -> AdaptorKeys {
+    AdaptorKeys::new(&contract_seed(seed, cid), suite.digits())
 }
 
 /// What the hub keeps of a setup.
@@ -105,8 +106,9 @@ impl<L: HubL2> Inner<L> {
         self.check_deposit(cid, &req.deposit)?;
         let l2 = self.l2.setup_terms(self, &req)?;
         let (n, m) = cut_and_choose(self.cfg.network);
-        let (lamport, wots) = pi1_keys(&self.cfg.seed, cid, req.wots);
-        let setup = HpSetup { cid, n, m, unit: req.unit, deposit: req.deposit, lamport, wots, adaptor: hub_adaptor(&self.cfg.seed, cid).public(), l2 };
+        let suite = self.cfg.statement.suite();
+        let (lamport, wots) = pi1_keys(suite, &self.cfg.seed, cid, req.wots);
+        let setup = HpSetup { cid, n, m, unit: req.unit, deposit: req.deposit, lamport, wots, adaptor: hub_adaptor(suite, &self.cfg.seed, cid).public(), l2 };
         self.hp_save(cid, &Prepared { setup: setup.clone(), commit: None, kept: vec![], uploaded: Default::default(), opened: vec![] })?;
         Ok(setup)
     }
@@ -118,7 +120,7 @@ impl<L: HubL2> Inner<L> {
         let mut p = self.hp_prepared(cid)?;
         check_commit(&c, p.setup.n)?;
         self.l2.check_keys(&c.keys)?;
-        dealing_from_hex(&c.dealing, (p.setup.n - p.setup.m) as usize)?;
+        dealing_from_hex(self.cfg.statement.suite(), &c.dealing, (p.setup.n - p.setup.m) as usize)?;
         if let Some(old) = &p.commit {
             ensure!(old.commitments == c.commitments && old.dealing == c.dealing && old.keys == c.keys, "contract {cid}'s instances are committed already");
             return Ok(HpKept { cid, kept: p.kept });
@@ -138,11 +140,11 @@ impl<L: HubL2> Inner<L> {
         let mut p = self.hp_prepared(cid)?;
         let commit = p.commit.as_ref().context("no instances committed")?;
         ensure!(p.kept.contains(&i), "instance {i} is not kept");
-        let inst = Instance::from_bytes(bytes).with_context(|| format!("instance {i} is no instance"))?;
+        let inst = Instance::from_bytes(self.cfg.statement.suite(), bytes).with_context(|| format!("instance {i} is no instance"))?;
         ensure!(hex::encode(inst.commitment()) == commit.commitments[i as usize - 1], "instance {i} is not the one committed");
         std::fs::create_dir_all(self.hp_dir(cid))?;
         std::fs::write(self.hp_dir(cid).join(format!("instance-{i}.bin")), bytes)?;
-        p.uploaded.insert(i, inst.hmsg);
+        p.uploaded.insert(i, inst.hmsg());
         self.hp_save(cid, &p)?;
         Ok(serde_json::json!({ "kept": i }).to_string())
     }
@@ -159,8 +161,9 @@ impl<L: HubL2> Inner<L> {
         let commit = p.commit.clone().context("no instances committed")?;
         let (l2_keys, l2_offer) = self.l2.open_keys(self, &s, &commit.keys, req, t_close)?;
         ensure!(p.kept.iter().all(|i| p.uploaded.contains_key(i)), "not every kept instance uploaded");
-        let opened: Vec<_> = req.dispute.hp_opened.iter().map(Opened::read).collect::<Result<_>>()?;
-        let dealing = dealing_from_hex(&commit.dealing, (s.n - s.m) as usize)?;
+        let suite = self.cfg.statement.suite();
+        let opened: Vec<_> = req.dispute.hp_opened.iter().map(|o| o.read(suite)).collect::<Result<_>>()?;
+        let dealing = dealing_from_hex(suite, &commit.dealing, (s.n - s.m) as usize)?;
         let commitments: Vec<Hash> = commit.commitments.iter().map(|c| hex::decode(c)?.try_into().map_err(|_| anyhow::anyhow!("a commitment of other than 32 bytes"))).collect::<Result<_>>()?;
         let kind = self.cfg.statement.hp_kind()?;
         let journal = self.l2.setup_journal(cid, &s, &commit.keys)?;
@@ -191,9 +194,10 @@ impl<L: HubL2> Inner<L> {
         let cid = record.cid();
         let p = self.hp_prepared(cid)?;
         let commit = p.commit.as_ref().context("no instances committed")?;
-        let dealing = dealing_from_hex(&commit.dealing, (p.setup.n - p.setup.m) as usize)?;
+        let suite = self.cfg.statement.suite();
+        let dealing = dealing_from_hex(suite, &commit.dealing, (p.setup.n - p.setup.m) as usize)?;
         let msg = lichen_babe::graph::Graph::link_sighash(set, "challenge_assert")?;
-        let presigs: Vec<[Presig; VALUES]> = hub_adaptor(&self.cfg.seed, cid).presign(&msg, &lichen_babe::reveal::points(&dealing)).into_iter().map(|p| p.map(Presig::from)).collect();
+        let presigs: Vec<[Presig; VALUES]> = hub_adaptor(suite, &self.cfg.seed, cid).presign(&msg, &lichen_babe::reveal::points(&dealing)).into_iter().map(|p| p.map(Presig::from)).collect();
         record.dispute.hub_presigs = presigs.clone();
         offer.hp_presigs = presigs;
         Ok(())
@@ -208,5 +212,72 @@ impl<L: HubL2> Inner<L> {
             p.verify_input(&record.pubs[0].payment, 0, s).with_context(|| format!("the user's signature on {}", p.name))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lichen_babe::opening::{self, Garbler};
+    use lichen_babe::statement::Kind;
+    use lichen_babe::vsss::{deal, Dealing};
+    use lichen_contract::{PartyKeys, Role};
+    use lichen_proto::setup::dealing_to_hex;
+    use lichen_proto::HpRequest;
+
+    use super::*;
+
+    /// The wallet's two large JSON requests, their values dummies of the
+    /// encodings' sizes (the L2's `keys`, its own to size, left null).
+    fn the_opening_requests_pass_the_body_limit(suite: Suite, dealing_bytes: usize, opened_bytes: usize) {
+        let (n, m) = cut_and_choose(lichen_chain::Net::Mutinynet);
+        assert_eq!((n, m), (78, 10));
+        let degree = (n - m) as usize;
+        let (_, one) = deal(1, degree, &mut ChaCha20Rng::from_seed([7; 32]));
+        let dealing = dealing_to_hex(&Dealing { commitments: vec![one.commitments[0].clone(); suite.digits()] });
+        assert_eq!(dealing.len(), 2 * dealing_bytes);
+        dealing_from_hex(suite, &dealing, degree).unwrap();
+        let commit = HpCommit { cid: u32::MAX, keys: serde_json::Value::Null, commitments: vec![hex::encode([0xff; 32]); n as usize], dealing };
+
+        let hp_opened: Vec<Opened> = (m + 1..=n).map(|i| Opened::of(&opening::Opened { i, seed: [0xff; 32], shares: vec![[[0xff; 32]; VALUES]; suite.digits()] })).collect();
+        assert_eq!(hp_opened.len(), degree);
+        assert!(hp_opened.iter().all(|o| o.shares.len() == 2 * opened_bytes));
+        let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51; 34]);
+        let mut alice = PartyKeys::from_seed(Role::User, Seed::from_label("alice")).public();
+        alice.payout_spk = spk.clone();
+        let most = bitcoin::Amount::MAX_MONEY.to_sat();
+        let coin = (bitcoin::OutPoint::null(), bitcoin::TxOut { value: bitcoin::Amount::MAX_MONEY, script_pubkey: spk.clone() });
+        let open = OpenRequest { alice, l2_address: [0xff; 32], deposit: most, liquidity: most, fee: most, reserve: most, dispute: HpRequest { hp_opened }, cid: u32::MAX, deposit_coin: coin, fee_spk: spk };
+
+        for (route, body) in [("/hp/commit", serde_json::to_string(&commit).unwrap()), ("/open", serde_json::to_string(&open).unwrap())] {
+            println!("{suite:?} {route}: {} B of {}, {} to spare", body.len(), crate::MAX_BODY, crate::MAX_BODY as i64 - body.len() as i64);
+            assert!(body.len() < crate::MAX_BODY, "{suite:?} {route}: {} B", body.len());
+        }
+    }
+
+    #[test]
+    fn the_opening_requests_pass_the_body_limit_on_bn254() {
+        the_opening_requests_pass_the_body_limit(Suite::Bn254, 2_313_432, 32_512);
+    }
+
+    #[test]
+    fn the_opening_requests_pass_the_body_limit_on_bls12_381() {
+        the_opening_requests_pass_the_body_limit(Suite::Bls12_381, 3_470_148, 48_768);
+    }
+
+    fn an_instance_passes_the_upload_limit(suite: Suite, bytes: usize) {
+        let g = Garbler::new(&Seed::from_label("alice"), 2, 1, &Kind::Mock(suite), &[7; 68]);
+        let len = g.instance(1).to_bytes().len();
+        assert_eq!(len, bytes);
+        assert!(len <= crate::MAX_INSTANCE);
+    }
+
+    #[test]
+    fn an_instance_passes_the_upload_limit_on_bn254() {
+        an_instance_passes_the_upload_limit(Suite::Bn254, 25_024_328);
+    }
+
+    #[test]
+    fn an_instance_passes_the_upload_limit_on_bls12_381() {
+        an_instance_passes_the_upload_limit(Suite::Bls12_381, 65_644_392);
     }
 }

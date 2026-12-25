@@ -48,7 +48,7 @@ impl Engine<'_> {
         let asserted = d.asserted(&assert)?;
         let kind = statement.hp_kind()?;
         let valid = match self.proof_parts(d.record.cid()) {
-            Ok(parts) => asserted.proof(&parts.pi2, &parts.pi3).is_some_and(|p| kind.verify(journal, &p)),
+            Ok(parts) => asserted.proof(statement.suite(), &parts.pi2, &parts.pi3).is_some_and(|p| kind.verify(journal, &p)),
             Err(e) => {
                 self.step(format!("the hub didn't hand over the rest of its proof: {e:#}"));
                 false

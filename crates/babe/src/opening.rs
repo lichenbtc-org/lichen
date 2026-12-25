@@ -12,18 +12,15 @@
 //! what each side stores are the caller's.
 
 use anyhow::{ensure, Result};
-use ark_bn254::{Bn254, Fr};
-use ark_groth16::{Proof, VerifyingKey};
 use ark_std::rand::{CryptoRng, RngCore};
 use lichen_btc::keys::Seed;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use sha2::{Digest, Sha256};
 
-use crate::setup::{check_opened, instance, par, Hash, Instance, Secret, DIGITS, VALUES};
-use crate::statement::Kind;
+use crate::setup::{check_opened, instance, par, Hash, Instance, Msg, Secret, VALUES};
+use crate::statement::{Kind, Proof, Statement};
 use crate::vsss::{deal, Dealer, Dealing};
-use crate::we::Msg;
 
 /// An instance opened: its number (from 1), its seed and its shares.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,8 +38,7 @@ pub struct Garbler {
     m: u32,
     dealer: Dealer,
     dealing: Dealing,
-    vk: VerifyingKey<Bn254>,
-    public: Vec<Fr>,
+    statement: Statement,
 }
 
 impl Garbler {
@@ -58,8 +54,8 @@ impl Garbler {
         h.update((journal.len() as u64).to_le_bytes());
         h.update(journal);
         let seed = Seed::new(h.finalize().into());
-        let (dealer, dealing) = deal(DIGITS, (n - m) as usize, &mut ChaCha20Rng::from_seed(seed.derive_bytes("dealing")));
-        Garbler { seed, n, m, dealer, dealing, vk: kind.verifying_key(), public: kind.public_inputs(journal) }
+        let (dealer, dealing) = deal(kind.suite().digits(), (n - m) as usize, &mut ChaCha20Rng::from_seed(seed.derive_bytes("dealing")));
+        Garbler { seed, n, m, dealer, dealing, statement: kind.statement(journal) }
     }
 
     /// The dealing's commitments, which she publishes with her own.
@@ -73,7 +69,7 @@ impl Garbler {
 
     /// Instance `i` (from 1), built again.
     pub fn instance(&self, i: u32) -> Instance {
-        instance(&self.seed_of(i), &self.dealer.shares(u64::from(i)), &self.vk, &self.public).0
+        instance(&self.seed_of(i), &self.dealer.shares(u64::from(i)), &self.statement).0
     }
 
     /// The N instances' commitments, built across the machine's cores;
@@ -93,8 +89,12 @@ impl Garbler {
         Ok((1..=self.n).filter(|i| !kept.contains(i)).map(|i| Opened { i, seed: self.seed_of(i), shares: self.dealer.shares(u64::from(i)) }).collect())
     }
 
-    /// The secrets of π1's `digits`, as her challenge reveals them.
+    /// The secrets of π1's `digits`, as her challenge reveals them: none
+    /// for another number of digits than the statement's suite has.
     pub fn reveal(&self, digits: &[u8]) -> Vec<Secret> {
+        if digits.len() != self.statement.suite().digits() {
+            return vec![];
+        }
         digits.iter().enumerate().map(|(j, v)| self.dealer.reveal(j, *v)).collect()
     }
 }
@@ -119,10 +119,11 @@ pub fn check<R: RngCore + CryptoRng>(commitments: &[Hash], kept: &[u32], dealing
     let n = commitments.len() as u32;
     let want: Vec<u32> = (1..=n).filter(|i| !kept.contains(i)).collect();
     ensure!(opened.iter().map(|o| o.i).eq(want.iter().copied()), "other instances opened than those not kept");
+    ensure!(dealing.commitments.len() == kind.suite().digits(), "a dealing of another suite");
     let shares: Vec<(u64, Vec<[Secret; VALUES]>)> = opened.iter().map(|o| (u64::from(o.i), o.shares.clone())).collect();
     ensure!(dealing.verify(&shares, rng), "an opened instance's shares are off the dealing's polynomials");
-    let (vk, public) = (kind.verifying_key(), kind.public_inputs(journal));
-    let ok = par(opened.len(), |k| check_opened(&commitments[opened[k].i as usize - 1], &opened[k].seed, &opened[k].shares, &vk, &public));
+    let statement = kind.statement(journal);
+    let ok = par(opened.len(), |k| check_opened(&commitments[opened[k].i as usize - 1], &opened[k].seed, &opened[k].shares, &statement));
     if let Some(k) = ok.iter().position(|o| !o) {
         anyhow::bail!("opened instance {} is not the one committed", opened[k].i);
     }
@@ -135,7 +136,7 @@ pub fn check<R: RngCore + CryptoRng>(commitments: &[Hash], kept: &[u32], dealing
 /// whose `msg` opens its hashlock. Any failure of a kept instance counts
 /// it false, `failed` hears why, and the next is tried
 /// ([`crate::setup::answer`]); None only when all have failed.
-pub fn answer(kept: impl IntoIterator<Item = (u32, Result<Vec<u8>>)>, opened: &[Opened], bits: &[bool], revealed: &[Secret], proof: &Proof<Bn254>, failed: impl FnMut(u64, &anyhow::Error)) -> Option<(usize, Msg)> {
+pub fn answer(kept: impl IntoIterator<Item = (u32, Result<Vec<u8>>)>, opened: &[Opened], bits: &[bool], revealed: &[Secret], proof: &Proof, failed: impl FnMut(u64, &anyhow::Error)) -> Option<(usize, Msg)> {
     let digits = crate::setup::digits(bits);
     let of_digits: Vec<(u64, Vec<Secret>)> = opened.iter().map(|o| (u64::from(o.i), o.shares.iter().zip(&digits).map(|(s, v)| s[*v as usize]).collect())).collect();
     crate::setup::answer(kept.into_iter().map(|(i, b)| (u64::from(i), b)), &of_digits, revealed, bits, proof, failed)
@@ -144,9 +145,9 @@ pub fn answer(kept: impl IntoIterator<Item = (u32, Result<Vec<u8>>)>, opened: &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gadget::input;
     use crate::reveal::{check_presigs, complete, extract, points, reveal_args, AdaptorKeys, LamportKey};
     use crate::statement::mock_prove;
+    use crate::Suite;
     use ark_std::rand::rngs::StdRng;
     use lichen_btc::secp256k1::Message;
 
@@ -162,10 +163,9 @@ mod tests {
     /// and answers from a kept instance, its first kept one malformed.
     /// A lie in an opened instance, another statement's proof and another
     /// contract's dealing are caught.
-    #[test]
-    fn the_cut_and_choose_from_garbling_to_the_answer() {
+    fn the_cut_and_choose_from_garbling_to_the_answer(suite: Suite) {
         let rng = &mut StdRng::seed_from_u64(5);
-        let (kind, journal) = (Kind::Mock, [7u8; 68]);
+        let (kind, journal) = (Kind::Mock(suite), [7u8; 68]);
         let (n, m) = (4, 2);
         let seed = Seed::from_label("alice/hp");
         // her side: N instances and the dealing
@@ -195,7 +195,7 @@ mod tests {
 
         // the hub pre-signs challenge_assert under her dealing's points
         let hub = Seed::from_label("hub/hp");
-        let (lamport, adaptor) = (LamportKey::new(&hub, DIGITS), AdaptorKeys::new(&hub, DIGITS));
+        let (lamport, adaptor) = (LamportKey::new(&hub, suite.digits()), AdaptorKeys::new(&hub, suite.digits()));
         let sighash = Message::from_digest([3; 32]);
         let presigs = adaptor.presign(&sighash, &points(g.dealing()));
         assert!(check_presigs(&adaptor.public(), &sighash, &points(g.dealing()), &presigs));
@@ -203,8 +203,8 @@ mod tests {
 
         // the dispute: π1 asserted, her challenge completes the hub's
         // pre-signatures for its digits, the hub extracts the secrets
-        let proof = mock_prove(&journal);
-        let bits = input(&proof.a);
+        let proof = mock_prove(suite, &journal);
+        let bits = proof.pi1_bits();
         let digits = crate::setup::digits(&bits);
         let sigs = complete(&presigs, &digits, &g.reveal(&digits));
         let (posted, revealed) = extract(&lamport.public(), &presigs, &reveal_args(&lamport.sign(&digits), &sigs)).unwrap();
@@ -218,8 +218,17 @@ mod tests {
         assert_eq!((k, failed), (1, vec![u64::from(kept[0])]));
         assert!(g.instance(kept[1]).is_msg(&msg));
         // another contract's proof opens none
-        let wrong = mock_prove(&[8u8; 68]);
+        let wrong = mock_prove(suite, &[8u8; 68]);
         let tries = kept.iter().map(|i| (*i, Ok(g.instance(*i).to_bytes())));
-        assert!(answer(tries, &opened, &input(&wrong.a), &revealed, &wrong, |_, _| ()).is_none());
+        assert!(answer(tries, &opened, &wrong.pi1_bits(), &revealed, &wrong, |_, _| ()).is_none());
+    }
+    #[test]
+    fn the_cut_and_choose_from_garbling_to_the_answer_on_bn254() {
+        the_cut_and_choose_from_garbling_to_the_answer(Suite::Bn254);
+    }
+
+    #[test]
+    fn the_cut_and_choose_from_garbling_to_the_answer_on_bls12_381() {
+        the_cut_and_choose_from_garbling_to_the_answer(Suite::Bls12_381);
     }
 }
