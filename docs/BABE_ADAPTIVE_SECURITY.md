@@ -111,4 +111,6 @@ Atoms are inputs and certain AND outputs; no independence of their **values** is
 
 ## Review status
 
+For the conditional extension to one opening and one dispute, see [BABE setup composition](BABE_SETUP_COMPOSITION.md).
+
 An independent read-only security reviewer checked the draft against the Boolean and arithmetic code and the cofactor note. Verdict: no confirmed gap in the hybrids or F + E bound, moderate confidence. Section 3 now makes the stream coupling invariant explicit as requested. This was not an external audit. The salt and the tags of `c9c9956` were reviewed as a design, before they were written, by a read-only security reviewer (verdict: accept, moderate confidence, no code run); what this note says of them in sections 1 and 2 was added afterward and has not been reviewed. Lean checks the local shift bijections and the cofactor results listed in the companion note, not the oracle argument or protocol composition.

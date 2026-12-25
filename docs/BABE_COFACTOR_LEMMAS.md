@@ -384,6 +384,8 @@ This section compares the note with what the paper states and proves about its g
 
 ### 11.5 Questions for the auditor
 
+For a simulation-based answer to question 5 and its single-use assumptions, see [BABE setup composition](BABE_SETUP_COMPOSITION.md).
+
 1. Is Theorem 5 true for the scheme the code implements? Its proof is the sketch quoted in 11.1. Does equivocation cover Remark 4's single ciphertext and hash-derived shifts, which neither the proof nor its footnote mentions? Is the privacy-free Boolean part (half gates with free XOR, `hash(label, gate)` for the AND gates and `shift(label, k, i, j)` for the DRE, each evaluated at labels related by Δ) authentic for an input chosen after the tables are seen, in the random oracle model?
 2. Does that step reduce the adaptive case to a statement for an input fixed independently of (ρ, λ, s), as 11.2 argues? If it does, is the claim of section 6 (masks of E(Fp), R = h·s, output r·g1(π')) a sufficient replacement for Theorem 4 in it?
 3. In Lemma 11 the simulator is given C_r(π1) = rπ1, the witness encryption's ct_prove for the π1 posted on chain; here it is r·g1(π1), the ct_prove of g1(π1). Lemma 2, the security of the witness encryption, is proved in the generic bilinear group model, where π1 is a handle of 𝔾1. Is it enough that the adversary can compute g1(π1) herself, so that the game of Definition 11 runs with g1(π1) as its π1? What a π1 outside G1 means for Groth16 and for the native code that reads π1 stays outside this note (section 8).
