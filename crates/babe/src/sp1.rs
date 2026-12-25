@@ -14,8 +14,8 @@
 //! A contract may instead verify under a [`Key`] of its own: the same
 //! circuit's key from a setup its parties made (a holder who trusts no
 //! public ceremony), with the same public inputs. Nothing in a key's bytes
-//! shows it is that circuit's: whoever takes one must know where it came
-//! from ([`Key::from_verified_setup`]).
+//! shows it is that circuit's or who knows its setup: the user needs it
+//! sound, the hub complete ([`Key`]).
 
 use std::sync::OnceLock;
 
@@ -57,10 +57,13 @@ const KEY_LEN: usize = 32 + 32 + 64 + 64 + 32 + 64 + 4 + 6 * 32 + 4 + 4;
 /// (`groth16_vk.bin`).
 ///
 /// Its checks make it a well-formed key, one encoding of one key: they
-/// can't make it SP1's circuit's. A key of any other circuit of five
-/// inputs passes them, and under it [`crate::statement::Kind::Sp1Own`]
-/// would take proofs of nothing SP1 ran; so would a key whose setup
-/// someone kept the toxic waste of. Taking one is trusting its setup.
+/// show neither who knows its setup's toxic waste nor that it is SP1's
+/// circuit's, its proving key proving what the circuit holds. The user,
+/// who garbles against it, needs it sound: a setup she made, or whose
+/// contributors she trusts. The hub, which proves under it, needs it
+/// complete: a transcript it verified against SP1's circuit, deriving
+/// the keys itself, or a holder could hand it a key under which its
+/// proofs fail.
 #[derive(Clone, Debug)]
 pub struct Key {
     bytes: Vec<u8>,
@@ -76,8 +79,9 @@ impl PartialEq for Key {
 impl Eq for Key {}
 
 impl Key {
-    /// The key of a setup of SP1's circuit the caller trusts: one whose
-    /// transcript it verified against the circuit, or made itself. Its
+    /// The key of a setup of SP1's circuit the caller trusts, as [`Key`]
+    /// says each side must: one whose transcript it verified against the
+    /// circuit, or made itself. Its
     /// bytes are refused unless they are gnark's one encoding of a key of
     /// five public inputs, no commitments and every point in its group
     /// and not zero, β and δ in G1 those in G2 (`sp1_verifier` reads
