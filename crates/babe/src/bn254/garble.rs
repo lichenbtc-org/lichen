@@ -284,12 +284,11 @@ mod tests {
         assert_ne!(evaluate(&gc, &x, &labels), pi * r);
     }
 
-    /// A recorded disagreement, BN254's own and kept as it is (BLS12-381 has
-    /// it too), listed for the audit: on bits that are no canonical point of
-    /// the curve the gates compute r·g, while natively (0, 0) reads as the
-    /// identity and the others as nothing.
+    /// On bits that are no canonical point of the curve the gates compute
+    /// r·g, while natively (0, 0) reads as the identity and the others as
+    /// nothing.
     #[test]
-    fn a_recorded_disagreement_kept_from_bn254_for_the_audit_no_point_reads_as_none_or_identity_and_garbles_as_g() {
+    fn bits_of_no_point_garble_as_g_and_read_as_none_or_the_identity() {
         let journal = [7u8; 68];
         let proof = mock_prove(&journal);
         let (b, c) = pi23_to_bytes(&proof);

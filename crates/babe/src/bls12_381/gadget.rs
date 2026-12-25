@@ -107,11 +107,8 @@ mod tests {
         assert_eq!(c.eval(&over), expect(&g));
     }
 
-    /// No output is a constant: each takes both values over these inputs,
-    /// which the proof of docs/BABE_ADAPTIVE_SECURITY.md relies on (its
-    /// section 3: every DRE source has nonempty support).
     #[test]
-    fn every_dre_source_takes_both_values() {
+    fn every_output_takes_both_values() {
         let c = circuit();
         let rng = &mut ChaCha20Rng::seed_from_u64(7);
         let mut inputs = vec![input(&G1Affine::generator()), input(&G1Affine::identity())];

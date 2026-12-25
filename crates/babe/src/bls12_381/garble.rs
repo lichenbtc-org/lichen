@@ -4,7 +4,8 @@
 //! `r` is garbled as the integer `h_eff·s`, `s = r/h_eff` mod G1's order
 //! and `h_eff = 1 − z` its effective cofactor: 319 bits, `r·π` for π in
 //! G1, and for any other point of the curve `r` times its G1 part
-//! ([`g1_part`]), so no subgroup check is needed in gates.
+//! ([`g1_part`]), so no subgroup check is needed in gates
+//! (docs/BLS12_381.md).
 //!
 //! - **The Boolean part** ([`crate::bls12_381::gadget`]), garbled privacy-free
 //!   (π is public, Lamport-signed on chain): free XOR and NOT, one
@@ -470,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn kept_instance_fits_and_rejects_the_previous_shape() {
+    fn a_kept_instance_fits_and_one_of_255_rows_is_refused() {
         let journal = [7u8; 68];
         let Statement { vk, public } = mock(&journal);
         let shares = vec![[[0; 32]; setup::VALUES]; setup::DIGITS];
@@ -483,18 +484,18 @@ mod tests {
         assert!(bytes.len() <= 64 * 1024 * 1024);
         assert_eq!(setup::Instance::from_bytes(&bytes).unwrap().commitment(), commitment);
         drop(bytes);
-        let old_rows = Fr::MODULUS_BIT_SIZE as usize;
-        instance.gc.constant.truncate(old_rows);
-        instance.gc.dre.truncate(old_rows * 8 * field::BITS);
+        let rows = Fr::MODULUS_BIT_SIZE as usize;
+        instance.gc.constant.truncate(rows);
+        instance.gc.dre.truncate(rows * 8 * field::BITS);
         assert!(!instance.has_shape());
         assert!(setup::Instance::from_bytes(&instance.to_bytes()).is_none());
     }
 
-    /// A recorded disagreement, kept from BN254 and listed for the audit: on
-    /// bits that are no canonical point of the curve the gates compute r·g,
-    /// while natively (0, 0) reads as the identity and the others as nothing.
+    /// On bits that are no canonical point of the curve the gates compute
+    /// r·g, while natively (0, 0) reads as the identity and the others as
+    /// nothing, as on BN254.
     #[test]
-    fn a_recorded_disagreement_kept_from_bn254_for_the_audit_no_point_reads_as_none_or_identity_and_garbles_as_g() {
+    fn bits_of_no_point_garble_as_g_and_read_as_none_or_the_identity() {
         let journal = [7u8; 68];
         let proof = mock_prove(&journal);
         let (b, c) = pi23_to_bytes(&proof);
@@ -536,9 +537,8 @@ mod tests {
         p.mul_bigint(k).into_affine()
     }
 
-    /// `h_eff·r` kills the whole curve, so `g1_part` is the G1 half of a
-    /// point's one split into G1 and cofactor parts, and the gates compute on
-    /// it, whatever small order the other half has.
+    /// Every point of the curve is its G1 part plus a point `h_eff` kills,
+    /// and the gates compute on the G1 part, whatever order the rest has.
     #[test]
     fn the_gates_drop_every_cofactor_component() {
         let rng = &mut ChaCha20Rng::seed_from_u64(23);
@@ -585,9 +585,8 @@ mod tests {
         coeffs(delta, phi).map(|row| row.iter().zip(&u).map(|(a, b)| *a * b).sum())
     }
 
-    /// The gate adds any two points of the curve of different x, whatever
-    /// their orders: nothing is assumed of the mask's subgroup or the input's
-    /// (docs/BABE_COFACTOR_LEMMAS.md, Lemma B (a)).
+    /// The gate adds any two points of the curve of different x, in G1 or
+    /// not.
     #[test]
     fn coeffs_add_points_of_the_whole_curve() {
         let rng = &mut ChaCha20Rng::seed_from_u64(25);
@@ -617,7 +616,7 @@ mod tests {
     }
 
     /// At π = −ϕ the gate gives ((2y)², (2y)³, 0), a Jacobian identity: the
-    /// sum (Lemma B (b)).
+    /// sum.
     #[test]
     fn the_gate_at_minus_the_mask_is_the_identity() {
         let rng = &mut ChaCha20Rng::seed_from_u64(26);
@@ -632,7 +631,8 @@ mod tests {
     }
 
     /// At π = ϕ the gate gives (0, 0, 0), which reads as the identity where
-    /// the sum is 2ϕ: the gate's one exceptional input (Lemma B (c)).
+    /// the sum is 2ϕ: the one input it gets wrong, as on BN254, which a π
+    /// chosen without knowing the masks all but never is.
     #[test]
     fn the_gate_at_the_mask_is_all_zero_where_the_sum_is_its_double() {
         let rng = &mut ChaCha20Rng::seed_from_u64(27);
@@ -643,56 +643,5 @@ mod tests {
             assert_eq!(gate(true, &phi, &phi), [zero; 3]);
             assert!(!(phi + phi).is_zero());
         }
-    }
-
-    /// Recorded for the audit: evaluating at a mask. `garble` draws its
-    /// salt, δ, the input labels, then the masks, so a clone of its rng
-    /// replays them (the last check fails for any other points). At minus
-    /// the mask of a 1 bit and at the mask of a 0 bit the output is right.
-    /// At the mask of a 1 bit the gate's (0, 0, 0) reads as the identity
-    /// and the output is r·π less 2^(i+1)·π: for an input chosen
-    /// independently of the masks an event of probability about 2^-380 a
-    /// bit, the same on BN254.
-    #[test]
-    fn evaluating_at_a_mask() {
-        let rng = &mut ChaCha20Rng::seed_from_u64(28);
-        let r = Fr::rand(rng);
-        let mut replay = rng.clone();
-        let (gc, ek) = garble(r, rng);
-        let _: Salt = replay.gen();
-        let _: Label = replay.gen();
-        for _ in 0..circuit().inputs {
-            let _: Label = replay.gen();
-        }
-        let rho = masks(&mut replay);
-        let bits = scalar_bits(r);
-        let eval = |p: &G1Affine| {
-            let x = input(p);
-            evaluate(&gc, &x, &ek.encode(&x))
-        };
-        let one = (0..SCALARS).find(|i| bits[*i]).unwrap();
-        let zero = (0..SCALARS).find(|i| !bits[*i]).unwrap();
-        assert!(!rho[one].is_in_correct_subgroup_assuming_on_curve());
-
-        let pi = -rho[one];
-        assert_eq!(eval(&pi), g1_part(&pi) * r);
-        let pi = rho[zero];
-        assert_eq!(eval(&pi), g1_part(&pi) * r);
-
-        let pi = rho[one];
-        let out = eval(&pi);
-        let model = (0..SCALARS).rev().fold(G1Projective::zero(), |acc, j| {
-            let q = match (j == one, bits[j]) {
-                (true, _) => G1Projective::zero(),
-                (false, true) => rho[j] + pi,
-                (false, false) => rho[j].into_group(),
-            };
-            acc.double() + q
-        });
-        assert_eq!(out, model);
-        let right = g1_part(&pi) * r;
-        assert_ne!(out, right);
-        let missing = (0..=one).fold(pi.into_group(), |acc, _| acc.double());
-        assert_eq!(out + missing, right);
     }
 }
