@@ -1,6 +1,7 @@
 import BabeCofactor.Masks
 import BabeCofactor.Gate
 import BabeCofactor.CoeffsVectors
+import BabeCofactor.Shifts
 
 /-!
 # Axioms of the statements
@@ -134,5 +135,17 @@ namespace BabeCofactor
 /-- info: 'BabeCofactor.coeffsVectors_points' does not depend on any axioms -/
 #guard_msgs in
 #print axioms coeffsVectors_points
+
+/-- info: 'BabeCofactor.entryEquiv' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms entryEquiv
+
+/-- info: 'BabeCofactor.entryEquiv_term' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms entryEquiv_term
+
+/-- info: 'BabeCofactor.pivotEquiv' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms pivotEquiv
 
 end BabeCofactor
