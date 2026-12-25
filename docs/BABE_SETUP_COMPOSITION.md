@@ -18,9 +18,11 @@
 
 ## 2. Bound
 
-**Verified (B).** Both backends here use BLAKE3 tags `lichen/babe/` followed by `and`, `dre`, `input`, `instance` or `we`, without suite or instance. The first three suffix payloads are `label:16 || gate:8`, `label:16 || k:4 || i:4 || j:1` and `secret:32 || d:4 || v:1 || k:1` respectively, indices and labels little-endian, secret the canonical k256 scalar bytes. DRE reduces 64 bytes little-endian. See backend `garble.rs::{hash,shift}` and the setup and WE functions above.
+**Verified (B).** At `9c71930` both backends use BLAKE3 tags `lichen/babe/` followed by `and`, `dre`, `input`, `instance` or `we`, without suite or instance. The first three suffix payloads are `label:16 || gate:8`, `label:16 || k:4 || i:4 || j:1` and `secret:32 || d:4 || v:1 || k:1` respectively, indices and labels little-endian, secret the canonical k256 scalar bytes. DRE reduces 64 bytes little-endian. See backend `garble.rs::{hash,shift}` and the setup and WE functions above.
 
 **Argued (A, specified variant only).** For BLS12-381 use `lichen/babe/bls12-381/` for all five tags, insert a uniform 32-byte salt immediately after each of the first three tags, and reduce 96 bytes for DRE. Draw the salt first inside `garble`, send it and include it unambiguously in the commitment. No assumption of fresh salt per WE cell. This is not a claim about a different checkout.
+
+**Verified (A against the code, added after the proof was written).** `c9c9956` implements this variant on BLS12-381 and leaves BN254 as in B: see `bls12_381/garble.rs::{Salt,hash,shift,garble}`, `bls12_381/setup.rs::{translate,instance}`, `Instance::{commitment,to_bytes}` and `bls12_381/we.rs::pad`. The salt is the first draw of `garble`, the first 32 bytes of the instance as sent, and follows the four lengths in the commitment at a fixed width. From that commit on, B describes BN254 only and A is BLS12-381 as built.
 
 **Argued.** Use the [one-instance model and hypotheses](BABE_ADAPTIVE_SECURITY.md#1-experiment-and-bound), including correct samplers and classical programmable random streams for BLAKE3. Count q external calls across all phases, including preprocessing, recomputation and any auxiliary oracle use, not private challenger calls. Use one oracle even for unrelated calls. Let L = 2¹²⁸, S = 2²⁵⁶, ℓ the secp256k1 scalar order, G the AND count, D = 8bn the nonconstant DRE count, n = 254 or 319, H the whole curve order, p the base prime. Set
 
@@ -98,4 +100,4 @@ where A interpolates the opened scalars and zero at zero, and c = f(0). Distinct
 
 ## Review status
 
-An independent read-only security reviewer compared the written hybrids and both bounds with sections 2 to 4 of the one-instance proof. Verdict: no confirmed gap, moderate confidence. The reviewer emphasized retaining H4's adaptive prediction obligation or the explicit set-guess loss. The review did not check implementation code or validate the assumptions. It was not an external audit.
+An independent read-only security reviewer compared the written hybrids and both bounds with sections 2 to 4 of the one-instance proof. Verdict: no confirmed gap, moderate confidence. The reviewer emphasized retaining H4's adaptive prediction obligation or the explicit set-guess loss. The review did not check implementation code or validate the assumptions. It was not an external audit. The paragraph comparing variant A with `c9c9956` was added afterward and was not before the reviewer.
