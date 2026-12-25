@@ -311,7 +311,7 @@ The tests are in the tests module of `crates/babe/src/bls12_381/garble.rs` and r
     lake exe cache get BabeCofactor.lean
     lake build
 
-The first command fetches Mathlib at the pinned revision and then its prebuilt object files for the modules these proofs import, and the second compiles the five files of this project: `Build completed successfully` is the result to look for, and an error in `Axioms.lean` is a failed axiom check. Give `cache get` the file name: without it, it downloads the prebuilt files of all of Mathlib, several times more. To install nothing outside the checkout, set these first, from the repository root (`tmp/` is not tracked):
+The first command fetches Mathlib at the pinned revision and then its prebuilt object files for the modules these proofs import, and the second compiles this project: `Build completed successfully` is the result to look for, and an error in `Axioms.lean` is a failed axiom check. Give `cache get` the file name: without it, it downloads the prebuilt files of all of Mathlib, several times more. To install nothing outside the checkout, set these first, from the repository root (`tmp/` is not tracked):
 
     export ELAN_HOME=$PWD/tmp/elan PATH=$PWD/tmp/elan/bin:$PATH
     export MATHLIB_CACHE_DIR=$PWD/tmp/mathlib-cache XDG_CACHE_HOME=$PWD/tmp/xdg-cache
@@ -329,6 +329,8 @@ Last checked on 2026-12-25 at commit `466eb1c`, from a clean checkout with the c
 What this establishes: the two matrices are equal at 16 masks for a 1 bit and 4 for a 0 bit, with b = 4. From there to every mask is an argument and not a check: each entry is, on both sides, a polynomial of degree at most 2 in each of x₁ and y₁ (in Lean by the definition; in Rust by reading `coeffs`, which only adds and multiplies the two coordinates and constants), and two such polynomials over Fp that agree on a 4×4 grid of distinct values are equal. What it does not establish: that `garble` and `evaluate` apply the matrix to the features as section 2 says, which rests on reading and on the tests of section 9 (their helper `gate` multiplies `coeffs` by u(π') itself); anything about the Boolean part; and it compares the Rust code with the text of the Lean file, so it means something only for a checkout on which the Lean build passes.
 
 ## 11. The paper's security statement and this note
+
+For the subsequent one-instance proof, including the scope of the oracle model, the correctness error and the remaining setup questions, see [BABE adaptive security](BABE_ADAPTIVE_SECURITY.md).
 
 This section compares the note with what the paper states and proves about its garbled circuit, Construction 2, in the revision identified at the top. Each paragraph or item is marked. **Verified** means read in that revision at the place cited; text in quotation marks is quoted from it, up to the notation. **Argued** means this note's own reasoning: on paper, like section 6, and not in Lean.
 
