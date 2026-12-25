@@ -19,10 +19,11 @@
 //! hub signs the same digits paired into four-bit ones and a checksum; the
 //! leaf ([`wots_reveal_verify`]) verifies the copied signature, checksum
 //! included, and splits each digit into the two 2-bit ones it selects keys
-//! with. `assert` is 4.3 kvB smaller and `challenge_assert` 3.7 kvB on BN254 (6.5
-//! and 5.6 on BLS12-381), and π1 can't be forged by hashing a digit forward. The dealing, adaptor keys and pre-signatures
-//! are the same. What reads a posted signature must read it as the script
-//! does ([`script_digit`]).
+//! with. `assert` is 4.3 kvB smaller and `challenge_assert` 3.7 kvB on
+//! BN254 (6.5 and 5.6 on BLS12-381), and π1 can't be forged by hashing a
+//! digit forward. The dealing, adaptor keys and pre-signatures are the
+//! same. What reads a posted signature must read it as the script does
+//! ([`script_digit`]).
 //!
 //! Two bits a step, so that the leaf's witness fits tapscript's initial
 //! stack (1,000 elements, BIP 342): a preimage and a signature a digit,

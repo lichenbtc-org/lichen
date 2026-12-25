@@ -1,6 +1,5 @@
-//! BABE's cryptography (ePrint 2026/065; the section, theorem and lemma
-//! numbers cited in this crate are those of its revision of 2026-10-05,
-//! and earlier revisions number some differently; agent notes:
+//! BABE's cryptography (ePrint 2026/065, cited by the numbers of its
+//! revision of 2026-10-05; agent notes:
 //! docs/BABE_GADGET_PLAN.md, step 4): the witness encryption for Groth16
 //! and the garbled circuit that computes its `ct_prove = r·π1` from π1's
 //! bits, its Boolean part built over the curve's base field in gates

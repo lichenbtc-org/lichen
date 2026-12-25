@@ -27,11 +27,8 @@ fetches at the commit `Cargo.lock` pins. The design is
 | `hub` | the hub's library: opens contracts, pays withdrawals (the fold), defaults contracts at `T_close`, plays every dispute's tail; its HTTP API (`GET /info`, the opening, `/withdraw`), with the L2's routes beside them; the L2's hooks (`l2`: `HubL2`, `Ctx`) |
 | `wallet` | the wallet's library: a key and its contracts with the hub (the opening, the cooperative withdrawal, the exit), the dispute's engine (`engine`), the L2's hooks (`l2`: `WalletL2`) |
 
-On BLS12-381, G1 has a cofactor and the gates check no subgroup: the
-scalar `r` is garbled as the 319-bit integer `h_eff·s` (`s = r/h_eff`)
-and the masks are sampled from the whole curve, so the circuit gives `r`
-times the G1 part of the posted π1, and natively a posted point is read
-as that G1 part.
+BLS12-381 is experimental, and its garbled circuit checks no subgroup:
+a posted π1 counts as its G1 part ([BLS12_381.md](BLS12_381.md)).
 
 ## A contract
 
@@ -96,9 +93,9 @@ checks its Groth16 wrap (`lichen_babe::statement::Kind::Risc0`,
 `Kind::Sp1`). Both are on BN254: a contract's curve is its statement's
 (`Statement::suite`), and the only statement on BLS12-381 so far is the
 mock, `hub-proves-mock-bls12-381`. A build of another SP1 setup (another
-release's key or recursion root) refuses the contracts of the earlier one, the hub's
-dispute and the wallet's exit alike: a hub upgrading SP1 keeps a build
-of the earlier setup running until its contracts close.
+release's key or recursion root) refuses the contracts of the earlier
+one, the hub's dispute and the wallet's exit alike: a hub upgrading SP1
+keeps a build of the earlier setup running until its contracts close.
 
 The two L2s are the worked examples:
 
