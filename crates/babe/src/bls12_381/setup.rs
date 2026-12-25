@@ -29,7 +29,7 @@ pub use crate::setup::{digits, Hash, Secret, VALUES};
 #[cfg(test)]
 pub use crate::setup::choose;
 
-use crate::bls12_381::garble::{evaluate, garble, Garbled, Label};
+use crate::bls12_381::garble::{evaluate, garble, Garbled, Label, Salt};
 use crate::vsss::interpolate;
 use crate::bls12_381::we::{decrypt, encrypt, Msg, Setup};
 
@@ -46,10 +46,12 @@ pub struct Instance {
     pub hmsg: Hash,
 }
 
-/// The mask on bit `k` of digit `d`'s label, for the secret of value `v`.
-fn translate(s: &Secret, d: usize, v: usize, k: usize) -> Label {
+/// The mask on bit `k` of digit `d`'s label, for the secret of value `v`,
+/// in the garbling of `salt`.
+fn translate(salt: &Salt, s: &Secret, d: usize, v: usize, k: usize) -> Label {
     let mut h = blake3::Hasher::new();
-    h.update(b"lichen/babe/input");
+    h.update(b"lichen/babe/bls12-381/input");
+    h.update(salt);
     h.update(s);
     h.update(&(d as u32).to_le_bytes());
     h.update(&[v as u8, k as u8]);
@@ -67,7 +69,7 @@ pub fn instance(seed: &[u8; 32], secrets: &[[Secret; VALUES]], vk: &VerifyingKey
     let table = secrets
         .iter()
         .enumerate()
-        .map(|(d, s)| core::array::from_fn(|v| core::array::from_fn(|k| ek.0[2 * d + k][(v >> k) & 1] ^ translate(&s[v], d, v, k))))
+        .map(|(d, s)| core::array::from_fn(|v| core::array::from_fn(|k| ek.0[2 * d + k][(v >> k) & 1] ^ translate(&gc.salt, &s[v], d, v, k))))
         .collect();
     let ct = encrypt(vk, public, &msg, r);
     (Instance { gc, table, ct, hmsg: Sha256::digest(msg).into() }, msg)
@@ -88,7 +90,7 @@ impl Instance {
             .zip(secrets)
             .zip(&self.table)
             .enumerate()
-            .flat_map(|(d, ((v, s), t))| (0..2).map(move |k| t[*v as usize][k] ^ translate(s, d, *v as usize, k)))
+            .flat_map(|(d, ((v, s), t))| (0..2).map(move |k| t[*v as usize][k] ^ translate(&self.gc.salt, s, d, *v as usize, k)))
             .collect()
     }
 
@@ -97,16 +99,17 @@ impl Instance {
         <Hash>::from(Sha256::digest(msg)) == self.hmsg
     }
 
-    /// The commitment to it, its parts' lengths first: bytes split
-    /// otherwise into its parts (labels moved from the circuit to the
-    /// table, field elements from `dre` to the constants) commit
+    /// The commitment to it, its parts' lengths first, then its salt:
+    /// bytes split otherwise into its parts (labels moved from the circuit
+    /// to the table, field elements from `dre` to the constants) commit
     /// otherwise, so a kept instance as committed evaluates as built.
     pub fn commitment(&self) -> Hash {
         let mut h = blake3::Hasher::new();
-        h.update(b"lichen/babe/instance");
+        h.update(b"lichen/babe/bls12-381/instance");
         for n in [self.gc.ands.len(), self.table.len(), self.gc.dre.len(), self.gc.constant.len()] {
             h.update(&(n as u64).to_le_bytes());
         }
+        h.update(&self.gc.salt);
         for l in self.gc.ands.iter().chain(self.table.iter().flatten().flatten()) {
             h.update(&l.to_le_bytes());
         }
@@ -124,10 +127,11 @@ impl Instance {
 
 impl Instance {
     /// Its bytes, as the hub sends it and Alice keeps it: the garbled
-    /// circuit, the table, the ciphertext, the hashlock.
+    /// circuit, its salt first, the table, the ciphertext, the hashlock.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.gc.size() + 64 * self.table.len() + 160);
         let put = |n: usize, v: &mut Vec<u8>| v.extend((n as u64).to_le_bytes());
+        v.extend(self.gc.salt);
         put(self.gc.ands.len(), &mut v);
         for l in &self.gc.ands {
             v.extend(l.to_le_bytes());
@@ -167,6 +171,7 @@ impl Instance {
             }
         }
         let mut r = Reader(b);
+        let salt = r.take(32)?.try_into().ok()?;
         let ands_n = r.count(16)?;
         let ands = (0..ands_n).map(|_| r.label()).collect::<Option<Vec<Label>>>()?;
         let dre_n = r.count(48)?;
@@ -191,7 +196,7 @@ impl Instance {
         let r_delta = G2Affine::deserialize_compressed(r.take(96)?).ok()?;
         let masked = r.take(32)?.try_into().ok()?;
         let hmsg = r.take(32)?.try_into().ok()?;
-        let inst = Instance { gc: Garbled { ands, dre, constant }, table, ct: Setup { r_delta, masked }, hmsg };
+        let inst = Instance { gc: Garbled { salt, ands, dre, constant }, table, ct: Setup { r_delta, masked }, hmsg };
         (r.0.is_empty() && inst.has_shape()).then_some(inst)
     }
 }

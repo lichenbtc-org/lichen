@@ -22,6 +22,9 @@
 //! - **Decoding**: `Q_i = (Σ_k t_ijk)_j`, Jacobian, is `λ_i`-randomized
 //!   `r_i·π + ρ_i`; `Σ 2^i Q_i = h_eff·s·π` as `Σ 2^i ρ_i = O`. The
 //!   masks are of the whole curve, as π may be.
+//! - **The hashes**: BLAKE3 over this suite's tag, then the garbling's
+//!   [`Salt`], then the label and its place. A garbling shares no hash
+//!   input with another, of this opening or of any, nor with BN254's.
 //!
 //! The input labels are the encoding key `ek`: under BABE, the Lamport
 //! key whose signature on π1 is its encoding (§6.1.3).
@@ -78,10 +81,15 @@ fn sample_point(rng: &mut impl Rng) -> G1Projective {
 /// coordinate's row of `C(δ, ϕ)` reads (Lemma 5), besides the constant.
 const ROWS: [&[usize]; 3] = [&[1, 2, 3], &[2, 3, 4, 5], &[1]];
 
-/// What the evaluator keeps: the AND gates' ciphertexts, the DRE's, and
-/// the constant terms.
+/// A garbling's own: uniform, so that no two garblings, of one opening or
+/// of two, hash the same input, whatever labels they share.
+pub type Salt = [u8; 32];
+
+/// What the evaluator keeps: the salt every hash of this garbling takes,
+/// the AND gates' ciphertexts, the DRE's, and the constant terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Garbled {
+    pub salt: Salt,
     pub ands: Vec<Label>,
     pub dre: Vec<Fq>,
     pub constant: Vec<[Fq; 3]>,
@@ -109,31 +117,43 @@ impl Garbled {
             && self.constant.len() == SCALARS
     }
 
-    /// Its size serialized: 16 bytes a label, 48 a field element.
+    /// Its size serialized: the salt, 16 bytes a label, 48 a field
+    /// element.
     pub fn size(&self) -> usize {
-        16 * self.ands.len() + 48 * (self.dre.len() + 3 * self.constant.len())
+        self.salt.len() + 16 * self.ands.len() + 48 * (self.dre.len() + 3 * self.constant.len())
     }
 }
 
-fn hash(l: Label, gate: usize) -> Label {
+fn hash(salt: &Salt, l: Label, gate: usize) -> Label {
     let mut h = blake3::Hasher::new();
-    h.update(b"lichen/babe/and");
+    h.update(b"lichen/babe/bls12-381/and");
+    h.update(salt);
     h.update(&l.to_le_bytes());
     h.update(&(gate as u64).to_le_bytes());
     u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
 }
 
-/// The shift a label gives entry (i, j) of output `k`: 64 bytes reduced,
-/// so uniform in Fq.
-fn shift(l: Label, k: usize, i: usize, j: usize) -> Fq {
+/// 96 bytes as a little-endian integer, reduced: each half reduced, the
+/// high one times 2^384, which costs a few multiplications where
+/// arkworks' reduction of the whole costs one a byte past the field's 48.
+fn reduce(wide: &[u8; 96]) -> Fq {
+    static HIGH: std::sync::OnceLock<Fq> = std::sync::OnceLock::new();
+    let high = HIGH.get_or_init(|| Fq::from(2u64).pow([384]));
+    Fq::from_le_bytes_mod_order(&wide[..48]) + Fq::from_le_bytes_mod_order(&wide[48..]) * high
+}
+
+/// The shift a label gives entry (i, j) of output `k`: 96 bytes reduced,
+/// twice the field's width, so uniform in Fq but for 2^-389.
+fn shift(salt: &Salt, l: Label, k: usize, i: usize, j: usize) -> Fq {
     let mut h = blake3::Hasher::new();
-    h.update(b"lichen/babe/dre");
+    h.update(b"lichen/babe/bls12-381/dre");
+    h.update(salt);
     h.update(&l.to_le_bytes());
     h.update(&[(k as u32).to_le_bytes(), (i as u32).to_le_bytes()].concat());
     h.update(&[j as u8]);
-    let mut wide = [0u8; 64];
+    let mut wide = [0u8; 96];
     h.finalize_xof().fill(&mut wide);
-    Fq::from_le_bytes_mod_order(&wide)
+    reduce(&wide)
 }
 
 /// `C(δ, ϕ)` (Lemma 5): `C·u(π)` is a Jacobian `ϕ + δπ` when
@@ -171,6 +191,7 @@ fn masks<R: Rng>(rng: &mut R) -> Vec<G1Affine> {
 /// Garbles `π ↦ r·π`.
 pub fn garble<R: Rng>(r: Fr, rng: &mut R) -> (Garbled, Encoding) {
     let c = circuit();
+    let salt: Salt = rng.gen();
     let delta: Label = rng.gen();
     let mut zero: Vec<Label> = Vec::with_capacity(c.inputs + c.gates.len());
     zero.extend((0..c.inputs).map(|_| rng.gen::<Label>()));
@@ -181,8 +202,8 @@ pub fn garble<R: Rng>(r: Fr, rng: &mut R) -> (Garbled, Encoding) {
             Gate::Not(a) => zero[a as usize] ^ delta,
             Gate::And(a, b) => {
                 let a0 = zero[a as usize];
-                let h0 = hash(a0, g);
-                ands.push(h0 ^ hash(a0 ^ delta, g) ^ zero[b as usize]);
+                let h0 = hash(&salt, a0, g);
+                ands.push(h0 ^ hash(&salt, a0 ^ delta, g) ^ zero[b as usize]);
                 h0
             }
         };
@@ -211,8 +232,8 @@ pub fn garble<R: Rng>(r: Fr, rng: &mut R) -> (Garbled, Encoding) {
                 let mut d = scale[j] * cf[j][blk];
                 for t in 0..BITS {
                     let k = (blk - 1) * BITS + t;
-                    let s = shift(out[k], k, i, j);
-                    dre.push(d + s - shift(out[k] ^ delta, k, i, j));
+                    let s = shift(&salt, out[k], k, i, j);
+                    dre.push(d + s - shift(&salt, out[k] ^ delta, k, i, j));
                     term -= s;
                     d.double_in_place();
                 }
@@ -222,7 +243,7 @@ pub fn garble<R: Rng>(r: Fr, rng: &mut R) -> (Garbled, Encoding) {
         constant.push(terms);
     }
     let ek = Encoding(zero[..c.inputs].iter().map(|l| [*l, l ^ delta]).collect());
-    (Garbled { ands, dre, constant }, ek)
+    (Garbled { salt, ands, dre, constant }, ek)
 }
 
 /// Evaluates on `input` (π's bits, [`crate::bls12_381::gadget::input`]) and its
@@ -240,7 +261,7 @@ pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective 
             Gate::Not(a) => label[a as usize],
             Gate::And(a, b) => {
                 let t = ands.next().expect("an AND's ciphertext");
-                let h = hash(label[a as usize], g);
+                let h = hash(&gc.salt, label[a as usize], g);
                 if v[a as usize] {
                     h ^ t ^ label[b as usize]
                 } else {
@@ -263,7 +284,7 @@ pub fn evaluate(gc: &Garbled, input: &[bool], labels: &[Label]) -> G1Projective 
                     let k = (blk - 1) * BITS + t;
                     let (u, l) = out[k];
                     let cipher = dre.next().expect("a DRE entry");
-                    *sum += shift(l, k, i, j);
+                    *sum += shift(&gc.salt, l, k, i, j);
                     if u {
                         *sum += cipher;
                     }
@@ -335,6 +356,29 @@ mod tests {
         let mut labels = ek.encode(&x);
         labels[3] ^= 1;
         assert_ne!(evaluate(&gc, &x, &labels), pi * r);
+    }
+
+    #[test]
+    fn a_shift_is_its_96_bytes_reduced() {
+        let rng = &mut ChaCha20Rng::seed_from_u64(3);
+        let mut wides = vec![[0u8; 96], [0xff; 96]];
+        wides.extend((0..64).map(|_| core::array::from_fn(|_| rng.gen())));
+        for wide in wides {
+            assert_eq!(reduce(&wide), Fq::from_le_bytes_mod_order(&wide));
+        }
+    }
+
+    #[test]
+    fn a_garbling_hashes_under_its_own_salt() {
+        let r = Fr::rand(&mut ark_std::test_rng());
+        let (mut gc, ek) = garble(r, &mut ChaCha20Rng::seed_from_u64(1));
+        let (other, _) = garble(r, &mut ChaCha20Rng::seed_from_u64(2));
+        assert_ne!(gc.salt, other.salt);
+        let pi: G1Affine = G1Projective::rand(&mut ark_std::test_rng()).into();
+        let x = input(&pi);
+        assert_eq!(evaluate(&gc, &x, &ek.encode(&x)), pi * r);
+        gc.salt[0] ^= 1;
+        assert_ne!(evaluate(&gc, &x, &ek.encode(&x)), pi * r);
     }
 
     #[test]
@@ -601,19 +645,21 @@ mod tests {
         }
     }
 
-    /// Recorded for the audit: evaluating at a mask. `garble` draws δ, the
-    /// input labels, then the masks, so a clone of its rng replays them (the
-    /// last check fails for any other points). At minus the mask of a 1 bit
-    /// and at the mask of a 0 bit the output is right. At the mask of a 1 bit
-    /// the gate's (0, 0, 0) reads as the identity and the output is r·π less
-    /// 2^(i+1)·π: for an input chosen independently of the masks an event of
-    /// probability about 2^-380 a bit, the same on BN254.
+    /// Recorded for the audit: evaluating at a mask. `garble` draws its
+    /// salt, δ, the input labels, then the masks, so a clone of its rng
+    /// replays them (the last check fails for any other points). At minus
+    /// the mask of a 1 bit and at the mask of a 0 bit the output is right.
+    /// At the mask of a 1 bit the gate's (0, 0, 0) reads as the identity
+    /// and the output is r·π less 2^(i+1)·π: for an input chosen
+    /// independently of the masks an event of probability about 2^-380 a
+    /// bit, the same on BN254.
     #[test]
     fn evaluating_at_a_mask() {
         let rng = &mut ChaCha20Rng::seed_from_u64(28);
         let r = Fr::rand(rng);
         let mut replay = rng.clone();
         let (gc, ek) = garble(r, rng);
+        let _: Salt = replay.gen();
         let _: Label = replay.gen();
         for _ in 0..circuit().inputs {
             let _: Label = replay.gen();

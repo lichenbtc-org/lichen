@@ -163,7 +163,7 @@ random**, stores the commitment and the choice.
 
 ### 6. `POST /hp/instance/<cid>/<i>`, once per kept instance
 
-**Alice → hub:** the instance's bytes (25,024,328 / 65,644,360 B each; about
+**Alice → hub:** the instance's bytes (25,024,328 / 65,644,392 B each; about
 250 / 656 MB in all). This is the slow step.
 
 **Hub checks** `i` is kept, the bytes parse as an instance of the circuit's

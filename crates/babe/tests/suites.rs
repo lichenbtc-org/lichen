@@ -88,16 +88,16 @@ fn an_instance_of_one_suite_is_refused_by_the_other() {
 
 #[test]
 fn an_instance_counting_other_field_elements_than_it_holds_is_refused() {
-    for suite in [Suite::Bn254, Suite::Bls12_381] {
+    for (suite, salt) in [(Suite::Bn254, 0), (Suite::Bls12_381, 32)] {
         for count in [1, 1 << 50, u64::MAX] {
-            let empty = [[0; 24].as_slice(), &count.to_le_bytes()].concat();
+            let empty = [vec![0; salt + 24], count.to_le_bytes().to_vec()].concat();
             assert_eq!(Instance::from_bytes(suite, &empty), None);
         }
         let statement = Kind::Mock(suite).statement(&JOURNAL);
         let (inst, _) = instance(&[21; 32], &vec![[[1; 32]; VALUES]; suite.digits()], &statement);
         let mut bytes = inst.to_bytes();
-        let ands = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-        let count = 8 + 16 * ands + 16;
+        let ands = u64::from_le_bytes(bytes[salt..salt + 8].try_into().unwrap()) as usize;
+        let count = salt + 8 + 16 * ands + 16;
         bytes[count..count + 8].copy_from_slice(&(1u64 << 50).to_le_bytes());
         assert_eq!(Instance::from_bytes(suite, &bytes), None);
     }
@@ -150,6 +150,18 @@ fn keys_signatures_and_presignatures_of_one_suite_are_refused_by_the_other() {
         assert_eq!(extract_wots(&wots.public(), &presigs, &args), None);
     }
     assert_eq!(digits(&[true, false, false, true]), [1, 2]);
+}
+
+/// A BLS12-381 instance as it commits with its salt, under the tags of its
+/// own suite: the same fixed seeds and shares as BN254's below.
+#[test]
+fn a_bls12_381_instance_commits_to_its_salted_form() {
+    let (kind, shares) = (Kind::Mock(Suite::Bls12_381), vec![[[1; 32]; VALUES]; Suite::Bls12_381.digits()]);
+    let (inst, _) = instance(&[21; 32], &shares, &kind.statement(&JOURNAL));
+    assert_eq!(inst.to_bytes().len(), 65_644_392);
+    assert_eq!(hex::encode(inst.commitment()), "7dbc0e43fc7f09a13658831f23fd35cd46a3f1b97602ab77bcb7b9807eb3cc88");
+    let g = Garbler::new(&Seed::from_label("alice/hp"), 4, 2, &kind, &JOURNAL);
+    assert_eq!(hex::encode(g.instance(1).commitment()), "638f38bf86b59e7aff7383430ff5a32946f0676d14b1f576fd52ddf8469f1341");
 }
 
 /// Computed at 9689ec5, before the second suite: an instance of a fixed

@@ -118,6 +118,14 @@ mod tests {
         let bytes = made[1].0.to_bytes();
         assert_eq!(crate::bls12_381::setup::Instance::from_bytes(&bytes).as_ref(), Some(&made[1].0));
         assert!(crate::bls12_381::setup::Instance::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+        // its salt comes first: without it the bytes are no instance, and
+        // under another it is another instance, committed otherwise
+        assert!(crate::bls12_381::setup::Instance::from_bytes(&bytes[32..]).is_none());
+        let mut salted = bytes.clone();
+        salted[0] ^= 1;
+        let salted = crate::bls12_381::setup::Instance::from_bytes(&salted).unwrap();
+        assert_eq!(salted.gc.salt[0], made[1].0.gc.salt[0] ^ 1);
+        assert_ne!(salted.commitment(), commitments[1]);
         // A commitment to malformed lengths is not a safe kept circuit.
         // Refuse it before funding, not by panicking during a dispute.
         for part in 0..4 {

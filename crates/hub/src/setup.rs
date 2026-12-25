@@ -278,6 +278,6 @@ mod tests {
 
     #[test]
     fn an_instance_passes_the_upload_limit_on_bls12_381() {
-        an_instance_passes_the_upload_limit(Suite::Bls12_381, 65_644_360);
+        an_instance_passes_the_upload_limit(Suite::Bls12_381, 65_644_392);
     }
 }

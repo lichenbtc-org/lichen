@@ -35,7 +35,7 @@ fn pad(t: &PairingOutput<Bls12_381>) -> Msg {
     let mut bytes = Vec::new();
     t.serialize_compressed(&mut bytes).expect("serialize");
     let mut h = blake3::Hasher::new();
-    h.update(b"lichen/babe/we");
+    h.update(b"lichen/babe/bls12-381/we");
     h.update(&bytes);
     *h.finalize().as_bytes()
 }
